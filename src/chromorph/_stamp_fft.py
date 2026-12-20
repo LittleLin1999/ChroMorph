@@ -1,9 +1,10 @@
-"""Exact central cutouts for GalSim 2.8.5 in single-threaded band workers.
+"""Exact central cutouts for GalSim 2.8.5 in band workers.
 
 Use GalSim's linked double-precision FFTW. All frequencies participate in
 the column transforms. The second (real) transforms are independent by row,
 so only rows intersecting the observed stamp need to be transformed.
 """
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 import weakref
 
@@ -32,28 +33,44 @@ class _FFTW:
 
 
 class _Plan:
-    """A pair of in-place plans bound to one owned, padded real workspace."""
-    def __init__(self, fftw, n, height):
+    """Transform a wrapped subimage in place, preserving its padded row stride."""
+    def __init__(self, fftw, n, height, kimage, executor):
         if n not in (1024, 1536, 2048, 3072) or not 0 < height <= n // 4:
             raise ValueError('Unsupported stamp layout')
         self.fftw = fftw
-        self.buffer = np.empty((n, n + 2), dtype=np.float64)
         self.key = n, height
+        self.kimage = kimage
+        self.bounds = galsim.BoundsI(0, n // 2, -n // 2, n // 2 - 1)
+        spectrum = kimage.subImage(self.bounds).array
+        if (spectrum.dtype != np.complex128 or spectrum.shape != (n, n // 2 + 1)
+                or spectrum.strides[1] != 16 or spectrum.strides[0] % 16
+                or spectrum.strides[0] < (n + 2) * 8 or not spectrum.flags.writeable):
+            raise RuntimeError('Unsupported FFTW storage')
+        self.buffer = spectrum.view(np.float64)
         self.start = n // 2 - height // 2
         length = ct.c_int(n)
         width = n // 2 + 1
-        address = self.buffer.ctypes.data
+        stride = spectrum.strides[0] // 16
         region = self.buffer[self.start:].ctypes.data
         backward, estimate = 1, 64  # FFTW_BACKWARD, FFTW_ESTIMATE
-        self.columns = fftw.complex(1, ct.byref(length), width,
-                                    address, None, width, 1,
-                                    address, None, width, 1, backward, estimate)
-        if not self.columns:
-            raise RuntimeError('FFTW column plan unavailable')
-        weakref.finalize(self, fftw.destroy, self.columns)
+        # Planning is serial. Each execution touches disjoint columns, even
+        # when GalSim wrapped a wider Fourier image into this subimage.
+        self.executor = executor
+        self.columns = []
+        mid = width // 2
+        parts = ((0, width),) if executor is None else ((0, mid), (mid, width - mid))
+        for first, count in parts:
+            address = spectrum[:, first:].ctypes.data
+            plan = fftw.complex(1, ct.byref(length), count,
+                                address, None, stride, 1,
+                                address, None, stride, 1, backward, estimate)
+            if not plan:
+                raise RuntimeError('FFTW column plan unavailable')
+            self.columns.append(plan)
+            weakref.finalize(self, fftw.destroy, plan)
         self.rows = fftw.real(1, ct.byref(length), height,
-                              region, None, 1, width,
-                              region, None, 1, n + 2, estimate)
+                              region, None, 1, stride,
+                              region, None, 1, 2 * stride, estimate)
         if not self.rows:
             raise RuntimeError('FFTW row plan unavailable')
         weakref.finalize(self, fftw.destroy, self.rows)
@@ -62,14 +79,18 @@ class _Plan:
         self.scale[2::4] *= -1
         self.scale[3::4] *= -1
 
-    def inverse(self, spectrum, width):
+    def inverse(self, width):
         n, height = self.key
-        if spectrum.shape != (n, n // 2 + 1) or spectrum.dtype != np.complex128:
-            raise ValueError('Unexpected wrapped spectrum')
-        source = spectrum.view(np.float64)
-        np.multiply(source[::2], self.scale, out=self.buffer[::2])
-        np.multiply(source[1::2], -self.scale, out=self.buffer[1::2])
-        self.fftw.execute(self.columns)
+        self.buffer[::2] *= self.scale
+        self.buffer[1::2] *= -self.scale
+        if self.executor is None:
+            self.fftw.execute(self.columns[0])
+        else:
+            other = self.executor.submit(self.fftw.execute, self.columns[1])
+            try:
+                self.fftw.execute(self.columns[0])
+            finally:
+                other.result()
         self.fftw.execute(self.rows)
         x = n // 2 - width // 2
         y = self.start
@@ -90,9 +111,13 @@ def _shift(phase, image, offset):
 
 class StampFFT:
     """Private to one spawned worker. Keep at most one transform layout."""
-    def __init__(self, fftw, phase):
+    def __init__(self, fftw, phase, parallel=False):
         self.fftw = fftw
         self.phase = phase
+        self.executor = ThreadPoolExecutor(max_workers=1) if parallel else None
+        if self.executor is not None:
+            weakref.finalize(self, self.executor.shutdown)
+        self.layout = None
         self.plan = None
         self.disabled = False
         self.draws = 0
@@ -105,29 +130,43 @@ class StampFFT:
         pos = obj._adjust_offset(image.bounds, galsim.PositionD(*offset), None, True)
         image.setCenter(0, 0)
         profile = image.wcs.profileToImage(obj, offset=pos)
-        kimage, n = profile.drawFFT_makeKImage(image)
-        if n not in (1024, 1536, 2048, 3072) or max(shape) > n // 4:
-            del kimage
-            return reference()
-        new_plan = self.plan is None or self.plan.key != (n, ny)
+        # At unit scale and center (0, 0), GalSim 2.8.5 uses the rounded
+        # size for the transform and maxk for any extra wrapping margins.
+        # Cache only the layout. Contents are overwritten on every draw.
+        size = image.good_fft_size(max(profile.getGoodImageSize(1.), nx, ny))
+        size = max(size, profile.gsparams.minimum_fft_size)
+        layout = (shape, size, profile.maxk, profile.gsparams)
+        new_plan = self.plan is None or self.layout != layout
         if new_plan:
             self.plan = None
+            kimage, n = profile.drawFFT_makeKImage(image)
+            if (n != size or n not in (1024, 1536, 2048, 3072) or max(shape) > n // 4
+                    or kimage.array.nbytes > 128 * 1024**2):
+                del kimage
+                return reference()
             try:
-                self.plan = _Plan(self.fftw, n, ny)
-                self.peak_bytes = max(self.peak_bytes, self.plan.buffer.nbytes)
+                self.plan = _Plan(self.fftw, n, ny, kimage, self.executor)
+                self.layout = layout
+                self.peak_bytes = max(self.peak_bytes, kimage.array.nbytes)
             except (RuntimeError, MemoryError):
                 self.disabled = True
                 del kimage
                 return reference()
+        else:
+            kimage = self.plan.kimage
+            kimage.setZero()
         obj._drawKImage(kimage)
         if pos.x or pos.y:
             _shift(self.phase, kimage, pos)
         # GalSim handles aliasing and Hermitian symmetry on the Nyquist edges.
-        bounds = galsim.BoundsI(0, n // 2, -n // 2, n // 2 - 1)
-        wrapped = kimage._wrap(bounds, True, False)
-        result = self.plan.inverse(wrapped.array, nx)
+        wrapped = kimage._wrap(self.plan.bounds, True, False)
+        if wrapped.array.ctypes.data != self.plan.buffer.ctypes.data:
+            # In-place plans are valid only for the buffer they were built on.
+            self.disabled = True
+            self.plan = None
+            return reference()
+        result = self.plan.inverse(nx)
         if new_plan:
-            del kimage, wrapped
             # Different FFTW builds can select different operation orders.
             expected = reference()
             if not np.array_equal(result, expected):
@@ -138,7 +177,7 @@ class StampFFT:
         return result
 
 
-def worker_fft():
+def worker_fft(parallel=False):
     if galsim.__version__ != '2.8.5':
         return None
     try:
@@ -155,4 +194,4 @@ def worker_fft():
     _shift(_phase, probe, pos)
     if not np.array_equal(probe.array, expected.array):
         return None
-    return StampFFT(fftw, _phase)
+    return StampFFT(fftw, _phase, parallel)

@@ -51,16 +51,28 @@ draws with the existing template cache.
 GalSim chooses the grid, generates the two phase vectors and wraps the
 Nyquist edges. The inverse transform uses every frequency. After all
 column transforms, only rows intersecting the stamp need a real transform.
-Each worker reuses one FFTW workspace (about 72 MiB at 3072 pixels).
-Only images whose longest side spans at most one quarter of the padded
-grid qualify. The worker checks fractional phases at startup and compares
-the first draw of each new plan with a normal draw. Any numerical mismatch
-disables the native path in that worker.
+Each worker transforms its GalSim Fourier buffer in place. The buffer is
+cleared between draws. Changes to grid size, stamp shape, frequency limit
+or GalSim settings trigger a new layout. This avoids a separate 72 MiB
+FFTW buffer on a 3072-pixel grid. Only stamps whose longest side spans
+at most a quarter of the grid qualify. The worker checks fractional
+phases at startup and compares the first draw of each new plan with a
+normal draw. Any numerical mismatch disables the native path in that worker.
 
 Use `scene.metrics['stamp_fft_draws']` to count accepted native renders.
-`peak_fft_workspace_bytes_per_worker` reports the largest FFTW data buffer.
-The first reference draw per plan adds setup time. Compare timings with
-the same inputs, worker count, cache state and accuracy settings.
+`peak_fft_workspace_bytes_per_worker` reports the largest shared transform
+buffer including the extra margins for Nyquist wrapping. If the available
+CPU count allows two threads per band worker, the worker splits the
+independent column transforms between two threads. It waits for both
+before transforming rows. `fft_threads_per_worker` reports 1 or 2 for
+active native draws and 0 when the native path is idle.
+
+The accelerated renderer also keeps up to 32 unshifted GalSim profiles.
+Position and registration changes reuse the same profile. Shape, PSF,
+pixel scale, coordinate matrix and renderer settings enter the cache key.
+This cache also benefits small local fits. The first reference draw per
+plan adds setup time. Compare timings with the same inputs, worker count,
+cache state and accuracy settings.
 
 ## Full and compressed Gaussian likelihoods
 

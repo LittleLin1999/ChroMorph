@@ -43,6 +43,7 @@ class GalSimRenderer:
             maximum_fft_size=maximum_fft_size, folding_threshold=folding_threshold, maxk_threshold=maxk_threshold)
         self.gsparams = galsim.GSParams(maximum_fft_size=maximum_fft_size,
             folding_threshold=folding_threshold, maxk_threshold=maxk_threshold)
+        self._gsparams_key = (self.gsparams, repr(self.gsparams))
         self._psfs = ExactLRU(64*1024**2, max_entries=32)
         self.metrics = dict(intrinsic_constructions=0, intrinsic_seconds=0., transform_seconds=0.,
             psf_preparations=0, psf_preparation_seconds=0., position_calls=0, position_seconds=0.,component_draws=0, total_draws=0,
@@ -61,7 +62,13 @@ class GalSimRenderer:
     def __reduce__(self): return (_rebuild_renderer, (self.configuration,))
 
     def cache_token(self):
-        return ('galsim', self.configuration['accuracy'], repr(self.gsparams), self.interpolation_order)
+        # GalSim's immutable GSParams are replaced by withParams(). Preserve
+        # the public token format without formatting it on every cache hit.
+        params, text = self._gsparams_key
+        if params is not self.gsparams:
+            text = repr(self.gsparams)
+            self._gsparams_key = (self.gsparams, text)
+        return ('galsim', self.configuration['accuracy'], text, self.interpolation_order)
 
     def _psf(self, observation):
         p = observation.psf
@@ -122,9 +129,13 @@ class GalSimRenderer:
             return np.asarray(image.array,dtype=float)
         finally:self.metrics['draw_seconds']+=time.perf_counter()-started
 
+    def _convolved(self, morphology, observation):
+        psf = self._psf(observation)
+        return self._convolve(self._intrinsic(morphology, observation), psf)
+
     def render(self, component, morphology, observation, shift=(0,0)):
-        psf=self._psf(observation)
-        obj=psf if isinstance(component,PointSource) else self._convolve(self._intrinsic(morphology,observation),psf)
+        obj = (self._psf(observation) if isinstance(component, PointSource)
+               else self._convolved(morphology, observation))
         image=self._draw(obj,observation,self._position(morphology,observation,shift))
         self.metrics['component_draws']+=1
         self.metrics['component_images_materialized']+=1

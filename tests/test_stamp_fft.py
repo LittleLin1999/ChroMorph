@@ -35,16 +35,18 @@ def test_phase_checks_buffers_and_rounding(monkeypatch):
     assert stamp.worker_fft() is None
 
 
-@pytest.fixture
-def renderers():
-    fft = stamp.worker_fft()
+@pytest.fixture(params=[False, True], ids=['serial', 'split'])
+def renderers(request):
+    fft = stamp.worker_fft(parallel=request.param)
     if fft is None:
         pytest.skip('Native phase or compatible GalSim FFTW unavailable')
     fast, direct = CachedRenderer(), GalSimRenderer()
     fast.stamp_fft = fft
     for r in (fast, direct):
         r.gsparams = r.gsparams.withParams(minimum_fft_size=1024)
-    return fast, direct
+    yield fast, direct
+    if fft.executor is not None:
+        fft.executor.shutdown()
 
 
 def render_pair(renderers, shape, dx, radius, integrated=True):
@@ -69,6 +71,9 @@ def test_native_stamp_reuses_plans_across_offsets_and_odd_even_shapes(renderers)
         pytest.skip('Local FFTW selected a different rounding order')
     assert fft.draws == 1
     plan = fft.plan
+    assert len(plan.columns) == (1 if fft.executor is None else 2)
+    assert np.shares_memory(plan.buffer, plan.kimage.array)
+    plan.kimage.array.fill(np.nan)
     render_pair(renderers, (25, 24), -.45, 2.1)
     assert fft.plan is plan
     np.testing.assert_array_equal(first, saved)
@@ -81,9 +86,26 @@ def test_native_stamp_reuses_plans_across_offsets_and_odd_even_shapes(renderers)
 
 def test_first_draw_mismatch_disables_native_path(renderers, monkeypatch):
     fft = renderers[0].stamp_fft
-    monkeypatch.setattr(stamp._Plan, 'inverse', lambda plan, array, width:
+    monkeypatch.setattr(stamp._Plan, 'inverse', lambda plan, width:
                         np.full((plan.key[1], width), np.nan))
     render_pair(renderers, (31, 31), .3, 2.)
     assert fft.disabled and fft.plan is None and fft.draws == 0
     render_pair(renderers, (31, 31), .1, 1.9)
     assert fft.draws == 0
+
+
+def test_fft_layout_change_invalidates_storage(renderers):
+    fast, direct = renderers
+    render_pair(renderers, (25, 25), .27, 2.)
+    if fast.stamp_fft.disabled:
+        pytest.skip('Local FFTW selected a different rounding order')
+    old = fast.stamp_fft.plan
+    for renderer in renderers:
+        renderer.gsparams = renderer.gsparams.withParams(minimum_fft_size=1536)
+    render_pair(renderers, (25, 25), -.31, 2.)
+    plan = fast.stamp_fft.plan
+    if plan is not None:
+        assert plan is not old and plan.key == (1536, 25)
+        assert fast.stamp_fft.peak_bytes == plan.kimage.array.nbytes
+    else:
+        assert fast.stamp_fft.disabled

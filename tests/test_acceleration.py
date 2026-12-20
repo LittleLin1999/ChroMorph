@@ -139,3 +139,38 @@ def test_batched_jacobian_preserves_registration_ties_and_limits(monkeypatch):
 
         np.testing.assert_array_equal(covariance(scene), covariance(reference))
         assert scene.metrics['derivative_batches'] == 2
+
+
+def test_profile_reuse_and_invalidation():
+    with scene_for('cache') as scene:
+        renderer = scene.renderer
+        obs = scene.observations[0]
+        values = scene.registry.unpack()
+        m = scene.prepare().morphology(scene.components[0], values)
+        profile = renderer._convolved(m, obs)
+        assert renderer._convolved(dict(m, x=m['x']+.2, y=m['y']-.3), obs) is profile
+        assert renderer._convolved(dict(m, n=m['n']+.001), obs) is not profile
+        obs.matrix = obs.matrix.copy()
+        obs.matrix[0, 1] += 1e-9
+        rotated = renderer._convolved(m, obs)
+        assert rotated is not profile
+        obs.psf.image = np.roll(obs.psf.image, 1, axis=0)
+        changed = renderer._convolved(m, obs)
+        assert changed is not rotated
+        token = renderer.cache_token()
+        renderer.gsparams = renderer.gsparams.withParams(minimum_fft_size=256)
+        assert renderer.cache_token() != token
+        assert renderer.cache_token()[2] == repr(renderer.gsparams)
+        assert renderer._convolved(m, obs) is not changed
+        scene.clear_caches()
+        assert not renderer._profiles
+
+
+@pytest.mark.parametrize('cpus,split', [(3, False), (4, True)])
+def test_fft_thread_budget(monkeypatch, cpus, split):
+    import chromorph.acceleration as acc
+    monkeypatch.setattr(acc, '_cpu_count', lambda: cpus)
+    monkeypatch.setattr(acc, '_worker_limit', lambda: 2)
+    with scene_for('auto') as scene:
+        assert scene.prepare()._split_columns is split
+        assert scene.metrics['fft_threads_per_worker'] == 0

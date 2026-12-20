@@ -23,13 +23,18 @@ MIN_GRID = 1024
 MAX_GRID = 3072
 
 
+def _cpu_count():
+    if hasattr(os, 'sched_getaffinity'):
+        return len(os.sched_getaffinity(0))
+    return getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+
+
 def _worker_limit():
     main = getattr(sys.modules.get('__main__'), '__file__', None)
     if (not main or not os.path.isfile(main) or mp.parent_process() is not None
             or mp.current_process().daemon):
         return 1
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
-    return min(4, cpus or 1)
+    return min(4, _cpu_count())
 
 
 class _CachedConvolution(galsim.Convolution):
@@ -68,6 +73,23 @@ class CachedRenderer(GalSimRenderer):
         self.products = self.kernels.empty_like()
         self.retain_product = True
         self.stamp_fft = None
+        self._profiles = ExactLRU(64 * 1024, max_entries=32)
+
+    def _convolved(self, morphology, observation):
+        # A centroid or registration step leaves the unshifted profile intact.
+        # Share the same object between the FFT sizing check and the draw.
+        if not self.kernels.max_bytes:
+            return super()._convolved(morphology, observation)
+        m, o = morphology, observation
+        key = (m['n'], m['re'], m['q'], m['pa'], tuple(o.matrix.ravel()),
+               o.psf.cache_token(), o.pixel_scale, self.cache_token())
+        obj = self._profiles.get(key)
+        if obj is None:
+            obj = super()._convolved(morphology, observation)
+            self._profiles[key] = obj
+        if type(obj) is _CachedConvolution:
+            obj.retain_product = self.retain_product
+        return obj
 
     def _draw(self, obj, observation, offset=(0., 0.)):
         reference = super()._draw
@@ -90,11 +112,11 @@ class CachedRenderer(GalSimRenderer):
         return obj
 
 
-def _init_worker(options, cache_mib):
+def _init_worker(options, cache_mib, parallel=False):
     global _renderer, _source
     from ._stamp_fft import worker_fft
     _renderer = CachedRenderer(cache_mib=cache_mib, **options)
-    _renderer.stamp_fft = worker_fft()
+    _renderer.stamp_fft = worker_fft(parallel)
     # Only the spatial type is needed by GalSimRenderer.render.
     _source = Sersic('unit', None)
 
@@ -120,8 +142,10 @@ class _BandEvaluator(PreparedEvaluator):
     def __init__(self, model, workers):
         super().__init__(model)
         self.limit = min(workers, len(self.observations))
+        self._split_columns = self.limit > 1 and _cpu_count() >= 2 * self.limit
         self.pools = {}
-        self.metrics.update(stamp_fft_draws=0, band_processes=0, remote_draws=0, kernel_hits=0,
+        self.metrics.update(stamp_fft_draws=0, fft_threads_per_worker=0,
+                            band_processes=0, remote_draws=0, kernel_hits=0,
                             product_hits=0, derivative_batches=0, prefetched_draws=0,
                             peak_cache_bytes_per_worker=0, peak_fft_workspace_bytes_per_worker=0)
         self.binding = self.renderer.cache_token()
@@ -135,7 +159,7 @@ class _BandEvaluator(PreparedEvaluator):
         size = self._sizes.get(key)
         if size is None:
             r = self.renderer
-            obj = r._convolve(r._intrinsic(m, obs), r._psf(obs))
+            obj = r._convolved(m, obs)
             size = galsim.Image.good_fft_size(max(obj.getGoodImageSize(1.), *obs.data.shape))
             self._sizes[key] = size
         return MIN_GRID <= size <= MAX_GRID
@@ -145,7 +169,7 @@ class _BandEvaluator(PreparedEvaluator):
         if slot not in self.pools:
             self.pools[slot] = ProcessPoolExecutor(
                 1, mp_context=mp.get_context('spawn'), initializer=_init_worker,
-                initargs=(self.renderer.configuration, 128))
+                initargs=(self.renderer.configuration, 128, self._split_columns))
             self.metrics['band_processes'] += 1
         return self.pools[slot]
 
@@ -171,6 +195,8 @@ class _BandEvaluator(PreparedEvaluator):
                 self.metrics['render_calls'] += 1
                 self.metrics['remote_draws'] += 1
                 self.metrics['stamp_fft_draws'] += stamps
+                if stamps:
+                    self.metrics['fft_threads_per_worker'] = 2 if self._split_columns else 1
                 self.metrics['kernel_hits'] += kernels
                 self.metrics['product_hits'] += products
                 self.metrics['peak_fft_workspace_bytes_per_worker'] = max(
@@ -251,6 +277,7 @@ class _BandEvaluator(PreparedEvaluator):
         self.pools.clear()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:
+            self.renderer._profiles.clear()
             self.renderer.kernels.clear()
             self.renderer.products.clear()
         super().clear_caches()
