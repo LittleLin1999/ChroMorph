@@ -51,16 +51,25 @@ class FitResult:
         vector = np.array([self.values[n] for n in names])
         central = scene.residual(self.values)
         jac = np.empty((len(central), len(names)))
+        def perturbed(name, value):
+            v = dict(self.values)
+            v[name] = value
+            for alias in scene.registry.ties:
+                v[alias] = v[scene.registry.resolve(alias)]
+            return v
+
+        intervals = []
         for i, name in enumerate(names):
             step = 1e-4*max(abs(vector[i]), 1.)
-            left, right = max(lo[i], vector[i]-step), min(hi[i], vector[i]+step)
-            def evaluate(value):
-                v = dict(self.values)
-                v[name] = value
-                for alias in scene.registry.ties:
-                    v[alias] = v[scene.registry.resolve(alias)]
-                return scene.residual(v)
-            jac[:, i] = (evaluate(right)-evaluate(left))/(right-left)
+            intervals.append((name, max(lo[i], vector[i]-step), min(hi[i], vector[i]+step)))
+        prefetch = getattr(scene.prepare(), 'prefetch_derivatives', None)
+        if prefetch is not None:
+            prefetch((name, perturbed(name, value)) for name, left, right in intervals
+                     for value in (right, left))
+        for i, (name, left, right) in enumerate(intervals):
+            upper = scene.residual(perturbed(name, right))
+            lower = scene.residual(perturbed(name, left))
+            jac[:, i] = (upper - lower) / (right - left)
         if not names:
             self.covariance = np.empty((0, 0)); self.correlation = self.covariance.copy()
             self.uncertainty = {}; self.identifiability = dict(rank=0, data_rank=0, null_modes=[], near_bounds=[], prior_information_fraction={})
@@ -117,7 +126,7 @@ class FitResult:
             centroids[c.name] = dict(reference_xy=xy, offset_reference_pixels=offset,
                                      offset_anchor=None if anchor is None else anchor.name)
         data = dict(result_schema_version=RESULT_SCHEMA_VERSION,model_schema_version=MODEL_SCHEMA_VERSION,
-                    model_signature=model_signature(scene),density_parameterization='registered coordinates',
+                    model_signature=model_signature(scene),renderer_configuration=getattr(scene.renderer,'configuration',{}),density_parameterization='registered coordinates',
                     values=self.values, chi2=self.chi2, bic_like=self.bic_like,
                     performance=getattr(self, 'performance', None),
                     success=self.success, best_optimizer=self.best_optimizer, centroids=centroids,

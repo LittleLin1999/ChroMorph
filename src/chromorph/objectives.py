@@ -82,6 +82,13 @@ class ProfiledObjective:
 
     def jacobian(self,vector):
         base=self.evaluate(vector,residual=True);points,steps=self.difference_points(vector)
+        # Only independent spatial templates may run ahead of the solves.
+        # Respect the per-evaluation deadline and any explicit worker map.
+        if self.workers is None and self.max_wall_seconds is None:
+            prefetch = getattr(self.evaluator, 'prefetch_derivatives', None)
+            if prefetch is not None:
+                prefetch((name, self.registry.unpack(point, self.names))
+                         for name, point in zip(self.names, points))
         results=(map(self.residual,points) if self.workers is None else self.workers(self.residual,points))
         columns=[(residual-base.residual)/step for residual,step in zip(results,steps)]
         self._state=base

@@ -58,7 +58,8 @@ class _CachedConvolution(galsim.Convolution):
         source._drawKImage(image)
         image.array[:] *= kernel
         # GalSim modifies the caller's buffer in place after this method.
-        self.products[key] = image.array.copy()
+        if self.retain_product:
+            self.products[key] = image.array.copy()
 
 
 class CachedRenderer(GalSimRenderer):
@@ -66,6 +67,7 @@ class CachedRenderer(GalSimRenderer):
         super().__init__(**options)
         self.kernels = ExactLRU(cache_mib * 1024**2, max_entries=64)
         self.products = self.kernels.empty_like()
+        self.retain_product = True
 
     def _convolve(self, profile, psf):
         if galsim.__version__ != '2.8.5' or not self.kernels.max_bytes:
@@ -73,6 +75,7 @@ class CachedRenderer(GalSimRenderer):
         start = time.perf_counter()
         obj = _CachedConvolution([profile, psf], gsparams=self.gsparams)
         obj.kernels, obj.products = self.kernels, self.products
+        obj.retain_product = self.retain_product
         self.metrics['convolution_builds'] += 1
         self.metrics['convolution_setup_seconds'] += time.perf_counter() - start
         return obj
@@ -83,6 +86,13 @@ def _init_worker(options, cache_mib):
     _renderer = CachedRenderer(cache_mib=cache_mib, **options)
     # Only the spatial type is needed by GalSimRenderer.render.
     _source = Sersic('unit', None)
+
+
+def _draw_batch(geometry, requests):
+    # The unperturbed model serves all position shifts. Avoid copying large
+    # one-use shape perturbations into that same Fourier cache.
+    _renderer.retain_product = len(requests) == 1
+    return [_draw(m, geometry, shift) for m, shift in requests]
 
 
 def _draw(morphology, geometry, shift):
@@ -98,7 +108,8 @@ class _BandEvaluator(PreparedEvaluator):
         self.limit = min(workers, len(self.observations))
         self.pools = {}
         self.metrics.update(band_processes=0, remote_draws=0, kernel_hits=0,
-                            product_hits=0, peak_cache_bytes_per_worker=0)
+                            product_hits=0, derivative_batches=0, prefetched_draws=0,
+                            peak_cache_bytes_per_worker=0)
         self.binding = self.renderer.cache_token()
         self._sizes = ExactLRU(256*1024, max_entries=256)
 
@@ -124,48 +135,97 @@ class _BandEvaluator(PreparedEvaluator):
             self.metrics['band_processes'] += 1
         return self.pools[slot]
 
+    def _can_dispatch(self):
+        return (self.limit > 1 and type(self.renderer) is CachedRenderer
+                and self.renderer.cache_token() == self.binding and self._basis_cache.max_bytes > 0)
+
+    def _render_bands(self, batches):
+        pending = []
+        for i, requests in batches.items():
+            obs = self.observations[i]
+            # Send each band's PSF once, keeping data and QR states in the parent.
+            geometry = SimpleNamespace(data=SimpleNamespace(shape=obs.data.shape),
+                                       matrix=obs.matrix, offset=obs.offset,
+                                       psf=obs.psf, pixel_scale=obs.pixel_scale)
+            job = self._pool(i).submit(_draw_batch, geometry, list(requests.values()))
+            pending.append((requests, job))
+        for requests, job in pending:
+            for key, (image, kernels, products, size) in zip(requests, job.result()):
+                image.setflags(write=False)
+                self._basis_cache[key] = image
+                self.metrics['render_calls'] += 1
+                self.metrics['remote_draws'] += 1
+                self.metrics['kernel_hits'] += kernels
+                self.metrics['product_hits'] += products
+                self.metrics['peak_cache_bytes_per_worker'] = max(
+                    size, self.metrics['peak_cache_bytes_per_worker'])
+
+    def prefetch_derivatives(self, trials):
+        """Group independent finite differences by band in existing workers."""
+        if not self.pools or not self._can_dispatch():
+            return
+        # Restrict temporary results to a small fraction of the image cache.
+        budget = min(16 * 1024**2, self._basis_cache.max_bytes // 4)
+        batches = {}
+        roots = self.registry.layout.roots
+        self._plans()
+        affected = {}
+        for component in self.components:
+            if type(component) is not Sersic:
+                continue
+            shape = {roots[n] for _, n in self._morphology_names[component.name]}
+            for i, obs in enumerate(self.observations):
+                if i % self.limit not in self.pools:
+                    continue
+                shifts = {roots[n] for n in self._observation_names[obs.name][:2]}
+                for name in shape | shifts:
+                    affected.setdefault(name, []).append((component, i))
+
+        # Use the same exact keys and tie resolution as a demand-driven draw.
+        for name, values in trials:
+            for component, i in affected.get(name, ()):
+                obs = self.observations[i]
+                m = self.morphology(component, values)
+                if not self._large(m, obs):
+                    continue
+                key = (obs.name, self.spatial_key(component, obs, values))
+                if key in self._basis_cache or key in batches.get(i, {}):
+                    continue
+                budget -= obs.data.size * 8
+                if budget < 0:
+                    return
+                batches.setdefault(i, {})[key] = (m, self.registration(obs, values))
+        count = sum(map(len, batches.values()))
+        if count > 1:
+            self._render_bands(batches)
+            self.metrics['derivative_batches'] += 1
+            self.metrics['prefetched_draws'] += count
+
     def unit_template(self, component, observation, values):
         local = super().unit_template
-        if (self.limit <= 1 or type(component) is not Sersic
-                or type(self.renderer) is not CachedRenderer
-                or self.renderer.cache_token() != self.binding
-                or self._basis_cache.max_bytes == 0):
+        if type(component) is not Sersic or not self._can_dispatch():
             return local(component, observation, values)
         key = (observation.name, self.spatial_key(component, observation, values))
         if key in self._basis_cache:
-            return local(component, observation, values)
+            return self._basis_cache[key]
         m = self.morphology(component, values)
         if not self._large(m, observation):
             return local(component, observation, values)
 
-        missing = [(i, obs) for i, obs in enumerate(self.observations)
-                   if (obs.name, self.spatial_key(component, obs, values)) not in self._basis_cache
-                   and self._large(m, obs)]
+        batches = {}
+        required = 0
+        for i, obs in enumerate(self.observations):
+            other = (obs.name, self.spatial_key(component, obs, values))
+            if other not in self._basis_cache and self._large(m, obs):
+                batches[i] = {other: (m, self.registration(obs, values))}
+                required += obs.data.size * 8
         # Keep a registration-only update local until there is a real batch.
-        if ((len(missing) < 2 and not self.pools)
-                or sum(o.data.size*8 for _, o in missing) > self._basis_cache.max_bytes
-                or not any(o is observation for _, o in missing)):
+        if ((len(batches) < 2 and not self.pools)
+                or required > self._basis_cache.max_bytes
+                or not any(self.observations[i] is observation for i in batches)):
             return local(component, observation, values)
-        pending = []
-        for i, obs in missing:
-            # Keep the large covariance, data, SED and QR states in the parent.
-            geometry = SimpleNamespace(data=SimpleNamespace(shape=obs.data.shape),
-                                       matrix=obs.matrix, offset=obs.offset,
-                                       psf=obs.psf, pixel_scale=obs.pixel_scale)
-            job = self._pool(i).submit(_draw, m, geometry, self.registration(obs, values))
-            pending.append((obs, job))
-        for obs, job in pending:
-            image, kernels, products, size = job.result()
-            self.store_template(component, obs, values, image)
-            self.metrics['render_calls'] += 1
-            self.metrics['remote_draws'] += 1
-            self.metrics['kernel_hits'] += kernels
-            self.metrics['product_hits'] += products
-            self.metrics['peak_cache_bytes_per_worker'] = max(
-                size, self.metrics['peak_cache_bytes_per_worker'])
-            if obs is observation:
-                result = image
-        return result
+        self._render_bands(batches)
+        return self._basis_cache[key]
 
     def clear_caches(self):
         for pool in self.pools.values():

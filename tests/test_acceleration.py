@@ -82,3 +82,60 @@ def test_stellar_plot_does_not_spawn_more_workers(tmp_path, monkeypatch):
         plt.close(fig)
         assert len(Executor.made) == 1
         assert len(Executor.made[0].requests) == 2
+
+
+def test_batched_jacobian_preserves_registration_ties_and_limits(monkeypatch):
+    import chromorph.acceleration as acc
+    from chromorph.objectives import ProfiledObjective
+    from chromorph.result import FitResult
+
+    monkeypatch.setattr(acc, 'MIN_GRID', 1)
+    monkeypatch.setattr(acc, '_worker_limit', lambda: 2)
+
+    def make_scene(mode):
+        cfg = dict(schema_version=3, fitting=dict(spatial_execution=mode, registration=True),
+                   components=[dict(name='s', spatial='sersic', sed=dict(model='free'))],
+                   ties={'s.morphology.y': 's.morphology.x'})
+        obs = observations(size=24)
+        for o in obs:
+            o.data[4, 5] = .5
+        return build_scene(cfg, obs)
+
+    with make_scene('auto') as scene, make_scene('off') as reference:
+        obj = ProfiledObjective(scene)
+        direct = ProfiledObjective(reference)
+        vector = scene.registry.initial(obj.names)
+        expected = direct.jacobian(vector)
+        np.testing.assert_array_equal(obj.jacobian(vector), expected)
+        # Two base images, five independent shape/position steps per band
+        # and two registration steps for the non-anchor band only.
+        assert scene.metrics['render_calls'] == reference.metrics['render_calls'] == 14
+        assert scene.metrics['prefetched_draws'] == 12
+        assert scene.metrics['derivative_batches'] == 1
+        assert obj.projection.metrics['solves'] == len(vector) + 1
+        np.testing.assert_array_equal(obj.jacobian(vector), expected)
+        assert scene.metrics['render_calls'] == 14
+
+        # A deadline must still be checked before each individual evaluation.
+        limited = ProfiledObjective(scene, max_wall_seconds=60)
+        vector[0] += .01
+        np.testing.assert_array_equal(limited.jacobian(vector), direct.jacobian(vector))
+        assert scene.metrics['derivative_batches'] == 1
+
+        # A small cache can hold a normal band pair but not the derivative batch.
+        cache = scene.prepare()._basis_cache
+        original = cache.max_bytes
+        cache.max_bytes = 2 * 24 * 24 * 8
+        vector[0] += .01
+        np.testing.assert_array_equal(obj.jacobian(vector), direct.jacobian(vector))
+        assert scene.metrics['derivative_batches'] == 1
+        cache.max_bytes = original
+
+        # Covariance uses both sides and may clip one of them at a bound.
+        def covariance(model):
+            fit = FitResult(model, model.registry.unpack(), [dict(success=True, objective=0.)], [])
+            fit.estimate_uncertainty()
+            return fit.covariance
+
+        np.testing.assert_array_equal(covariance(scene), covariance(reference))
+        assert scene.metrics['derivative_batches'] == 2

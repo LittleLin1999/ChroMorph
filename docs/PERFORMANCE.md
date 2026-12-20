@@ -6,6 +6,39 @@ parameter states with explicit memory limits; parameter rounding is not used.
 Each prepared physical component owns an isolated, lazily started FSPS process. Optional spectral
 workers can request calculations from multiple independent processes together.
 
+## Multi-band GalSim fits
+
+To enable automatic scheduling, merge these keys into the existing fit settings.
+
+```yaml
+fitting:
+  workers: 1
+  spatial_execution: auto
+```
+
+The default `off` keeps the standard renderer. With `cache`, a single process
+can reuse the Fourier PSF and unshifted convolution on GalSim 2.8.5. Other
+GalSim versions use their standard convolution. With `auto`, small images
+stay local and multiple eligible bands can share up to four persistent
+processes. Eligibility depends on the padded FFT grid (1024 to 3072 pixels),
+so a small cutout with an extended light profile can still benefit. Launch
+Python scripts under an `if __name__ == "__main__":` guard. Interactive
+sessions without a main file fall back to local execution. Setting `workers`
+above one selects optimizer-level parallelism and disables this acceleration.
+
+Existing band workers can render several finite-difference templates in one
+request per band. The parent still solves global amplitudes at each step in
+the original order. Prefetching uses at most 16 MiB of image payload or a
+quarter of the template cache, whichever is smaller. A fitting deadline
+disables Jacobian prefetching. Inspect `scene.metrics` for `band_processes`,
+`remote_draws`, `derivative_batches` and `prefetched_draws`.
+
+Keep the same `morphology.galsim.accuracy` for timing comparisons. The
+default is `reference` for unversioned YAML and schemas 1 and 2, and
+`balanced` for schema 3 and direct `GalSimRenderer()` construction.
+The scheduler leaves the configured thresholds and the GalSim grid intact.
+The saved `renderer_configuration` includes the effective thresholds.
+
 ## Full and compressed Gaussian likelihoods
 
 `FullPixelLikelihood` renders the complete scene at each evaluation and reuses
