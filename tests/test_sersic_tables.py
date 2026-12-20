@@ -106,3 +106,23 @@ def test_native_profiles_match_galsim(accuracy):
     assert fast.tables.metrics["sersic_table_profiles"] == 4
     assert fast.tables.metrics["sersic_table_fallbacks"] == 0
     assert galsim._galsim.SBSersic is cls
+
+
+@pytest.mark.parametrize("shape", [(1024, 512), (1025, 513)])
+def test_large_sheared_grid_preserves_coordinates_and_padding(shape):
+    if tables._extension() is None:
+        pytest.skip("Matching optional native Sérsic extension unavailable")
+    ref, test = [galsim.Sersic(n=5.21, half_light_radius=3.7) for _ in range(2)]
+    engine = tables.ParallelTables(2)
+    engine.prepare(test)
+    assert engine.metrics["sersic_table_profiles"] == 1
+
+    def draw_grid(profile):
+        rows, cols = shape
+        data = np.full((rows, cols + 5), 1. + 2.j)
+        image = galsim.Image(data[:, :cols], xmin=0, ymin=-(rows//2), scale=.004)
+        profile.shear(q=.38, beta=-32.*galsim.degrees)._drawKImage(image)
+        assert np.all(data[:, cols:] == 1. + 2.j)
+        return data
+
+    assert draw_grid(test).tobytes() == draw_grid(ref).tobytes()

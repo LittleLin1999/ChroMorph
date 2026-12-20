@@ -42,5 +42,8 @@ def prepare(archives, destination):
               + "                _gsparams->integration_relerr,\n"
               + "                _gsparams->integration_abserr*hankel_norm);\n"
               + sersic[end:])
+    # Split the oblique Fourier grid without changing its coordinate sums.
+    start = sersic.index("        for (int j=0; j<n; ++j,kx0+=dkxy,ky0+=dky,ptr+=skip)")
+    sersic = sersic[:start] + '        #include "fill_rows.inc"\n' + sersic[start:]
     (out / "SBSersic.inc").write_text(sersic)
     return [str(out), str(out / "pybind11/include")]

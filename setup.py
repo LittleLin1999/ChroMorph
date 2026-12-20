@@ -18,8 +18,8 @@ archives = os.environ.get('CHROMORPH_SERSIC_ARCHIVES')
 if archives and (sys.platform, platform.machine(), sys.version_info[:2]) == (
         'darwin', 'arm64', (3, 11)):
     extensions.append(Extension('chromorph._sersic_tables', ['native/sersic.cpp'],
-                                depends=['native/prepare.py'],
-                                extra_compile_args=['-std=c++14', '-O2', '-fvisibility=hidden']))
+                                depends=['native/prepare.py', 'native/fill_rows.inc'],
+                                include_dirs=['native'], extra_compile_args=['-std=c++14', '-O2', '-fvisibility=hidden']))
 
 
 class BuildExtensions(build_ext):

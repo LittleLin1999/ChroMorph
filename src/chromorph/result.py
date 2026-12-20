@@ -5,6 +5,7 @@ from pathlib import Path
 import html
 import importlib.metadata
 import json
+import os
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
@@ -118,7 +119,14 @@ class FitResult:
         from .inference import sample_emcee
         return sample_emcee(self.scene,self.values,steps=steps,walkers=walkers,seed=seed)
 
-    def write(self, directory, *, configuration=None):
+    def write(self, directory, *, configuration=None, plots=None):
+        """Save all fit products, optionally omitting the diagnostic and SED displays.
+
+        Explicit choices take precedence over CHROMORPH_PLOTS=0. Use a fresh
+        directory for screening since a skipped display does not remove old files.
+        """
+        if plots is None:
+            plots = os.environ.get('CHROMORPH_PLOTS') != '0'
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         scene = self.scene
@@ -191,11 +199,13 @@ class FitResult:
                       fits.ImageHDU(self.correlation, name='CORRELATION'),
                       fits.BinTableHDU(Table({'parameter': self.parameter_names}), name='PARAMETERS')]).writeto(
                           directory/'uncertainty.fits', overwrite=True, checksum=True)
-        self._plots(directory)
+        if plots:
+            self._plots(directory)
         body = '<h1>ChroMorph joint fit</h1><p>χ²={:.3f}; BIC-like={:.3f}</p>'.format(self.chi2, self.bic_like)
         body += '<ul>'+''.join('<li>'+html.escape(w)+'</li>' for w in self.warnings)+'</ul>'
         body += '<p>PSF model = central nuclear point source(s) only. Extended model = all non-nuclear components, including point-source clumps. The PSF FITS extension is the unit kernel; NUCLEUS is the fitted nuclear model.</p>'
-        body += '<img src="diagnostic.png" alt="Image model and residuals" style="max-width:100%"><img src="sed.png" alt="Independent component SEDs" style="max-width:100%">'
+        if plots:
+            body += '<img src="diagnostic.png" alt="Image model and residuals" style="max-width:100%"><img src="sed.png" alt="Independent component SEDs" style="max-width:100%">'
         body += '<p><a href="result.json">Parameters and provenance</a> · <a href="photometry.ecsv">Component photometry</a> · <a href="images.fits">Images</a> · <a href="uncertainty.fits">Local covariance</a></p>'
         (directory/'index.html').write_text('<!doctype html><html><meta charset="utf-8"><title>ChroMorph QA</title><body>'+body+'</body></html>')
 

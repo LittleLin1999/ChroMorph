@@ -62,6 +62,12 @@ def _checked(threads, params):
         b = test.drawKImage(**options).array
         if not np.isfinite(a).all() or a.tobytes() != b.tobytes():
             return None
+    # Exercise the two-row-block path with an odd, oblique Fourier grid.
+    def grid(obj):
+        return obj.shear(g1=.23, g2=-.18).drawKImage(nx=513, ny=1025, scale=.01).array
+    a, b = grid(ref), grid(test)
+    if not np.isfinite(a).all() or not np.array_equal(a, b):
+        return None
     return module
 
 

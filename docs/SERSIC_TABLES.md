@@ -3,7 +3,9 @@
 For fits that repeatedly change a high Sérsic index, ChroMorph can run
 independent Hankel integrals concurrently. The extension preserves GalSim's
 frequency sequence, integration tolerances, stopping rule, spline construction
-and ordered sums. It may compute unused samples at the end of a batch.
+and ordered sums. It also splits large sheared Fourier images across
+two tasks when the default log-frequency spacing permits read-only spline
+lookup. Each task retains the original order of coordinate additions. It may compute unused samples at the end of a batch.
 The cache uses the original, continuous Sérsic index.
 
 ## When it runs
@@ -30,7 +32,7 @@ that disabled the feature in a renderer. Both include band-worker activity.
 The optional extension shares C++ types with the GalSim 2.8.5 macOS 14
 arm64 CPython 3.11 wheel. It requires Apple's Clang and libdispatch.
 The runtime checks the GalSim binary fingerprint before loading the module.
-On the first eligible request it compares stepK, maxK and three Fourier
+On the first eligible request it compares stepK, maxK and four Fourier
 grids against GalSim. A missing extension, incompatible binary, failed
 probe or native calculation error leaves the original GalSim profile in use.
 The extension only acts on profiles owned by ChroMorph's cached renderer.

@@ -84,7 +84,7 @@ def observations_for(config):
     return observations, report, SEDContext(**context)
 
 
-def run_fit(config, output):
+def run_fit(config, output, *, plots=None):
     observations, report, context = observations_for(config)
     options = config.get('fitting', {})
     with build_scene(config, observations, context=context) as scene:
@@ -93,7 +93,7 @@ def run_fit(config, output):
         if not all(v['pass_same_grid'] for v in report['galsim_sampling'].values()):
             raise ValueError('Empirical PSF interpolation round-trip failed')
         result = scene.fit(**fit_options(config))
-        result.write(output, configuration=config)
+        result.write(output, configuration=config, plots=plots)
         _dump(Path(output)/'input_qa.json', report)
         return dict(chi2=result.chi2, bic_like=result.bic_like, uncertainty=result.uncertainty,
                     identifiability=result.identifiability, warnings=result.warnings,
@@ -109,6 +109,8 @@ def main(argv=None):
     inspect.add_argument('--output', type=Path)
     fit = commands.add_parser('fit')
     fit.add_argument('config', type=Path); fit.add_argument('--output', type=Path, required=True)
+    fit.add_argument('--no-plots', dest='plots', action='store_false', default=None,
+                     help='Skip diagnostic and SED displays while retaining numerical fit products')
     sample = commands.add_parser('sample-polychord')
     sample.add_argument('config', type=Path)
     sample.add_argument('--output', type=Path, required=True)
@@ -133,7 +135,7 @@ def main(argv=None):
             _dump(args.output, report)
         print(json.dumps(_json(report), indent=2)); return
     if args.command == 'fit':
-        result = run_fit(load_config(args.config), args.output)
+        result = run_fit(load_config(args.config), args.output, plots=args.plots)
         print(json.dumps(_json(result), indent=2)); return
     if args.command == 'sample-polychord':
         config = load_config(args.config)

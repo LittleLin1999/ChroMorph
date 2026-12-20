@@ -6,6 +6,23 @@ parameter states with explicit memory limits; parameter rounding is not used.
 Each prepared physical component owns an isolated, lazily started FSPS process. Optional spectral
 workers can request calculations from multiple independent processes together.
 
+## Screening fits without plots
+
+Use `chromorph fit model.yaml --output screening --no-plots` or
+`result.write("screening", plots=False)` to skip the diagnostic and SED
+figures. For scripts that call `write` without the keyword, set
+`CHROMORPH_PLOTS=0` for that invocation. An explicit `plots=True` or
+`plots=False` overrides the environment.
+
+Fit settings, error estimation and checkpoints remain unchanged. The
+output includes the numerical tables, both FITS files, JSON and a text
+report with links to the data. The two PNGs, two PDFs, `sed_display.json`
+and `sed_photometry.ecsv` are omitted. The main `photometry.ecsv` is
+always produced. Use a fresh output directory because existing figures
+are left untouched. To generate the full report from an in-memory fit,
+call `result.write("report", configuration=config, plots=True)` while
+the scene is open. This option controls individual fit reports only.
+
 ## Multi-band GalSim fits
 
 To enable automatic scheduling, merge these keys into the existing fit settings.

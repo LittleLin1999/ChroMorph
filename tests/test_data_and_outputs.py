@@ -136,3 +136,36 @@ def test_diagnostic_invalidation(tmp_path, renderer, monkeypatch):
         other = tmp_path/'other'
         other.mkdir()
         check_redraw(other)
+
+
+def test_screening_outputs_and_explicit_override(tmp_path, renderer, monkeypatch):
+    with Scene(observations(), renderer=renderer) as scene:
+        scene.add_component(clump('one'))
+        fit = scene.fit(multistart=1)
+        plots = []
+        monkeypatch.setattr(fit, '_plots', plots.append)
+        monkeypatch.delenv('CHROMORPH_PLOTS', raising=False)
+        fit.write(tmp_path/'explicit', plots=False)
+        monkeypatch.setenv('CHROMORPH_PLOTS', '0')
+        fit.write(tmp_path/'screen')
+        fit.write(tmp_path/'report', plots=True)
+        assert plots == [tmp_path/'report']
+        for folder in (tmp_path/'explicit', tmp_path/'screen'):
+            assert '<img' not in (folder/'index.html').read_text()
+            for filename in ('images.fits', 'uncertainty.fits', 'parameters.ecsv',
+                             'photometry.ecsv', 'result.json'):
+                assert (folder/filename).is_file()
+            np.testing.assert_array_equal(fits.getdata(folder/'uncertainty.fits', 1),
+                                          fit.covariance)
+            assert json.loads((folder/'result.json').read_text())['chi2'] == fit.chi2
+
+
+def test_fit_cli_no_plots(monkeypatch, tmp_path):
+    from chromorph import cli
+    choices = []
+    monkeypatch.setattr(cli, 'load_config', lambda path: {})
+    monkeypatch.setattr(cli, 'run_fit', lambda cfg, out, *, plots: choices.append(plots))
+    args = ['fit', 'config.yaml', '--output', str(tmp_path)]
+    cli.main(args)
+    cli.main(args + ['--no-plots'])
+    assert choices == [None, False]
