@@ -88,8 +88,7 @@ def run_fit(config, output):
     observations, report, context = observations_for(config)
     options = config.get('fitting', {})
     with build_scene(config, observations, context=context) as scene:
-        from .rendering import GalSimRenderer
-        scene.renderer = GalSimRenderer()
+        scene.prepare()._ensure_renderer()
         report['galsim_sampling'] = {o.name: scene.renderer.validate_psf_sampling(o) for o in observations}
         if not all(v['pass_same_grid'] for v in report['galsim_sampling'].values()):
             raise ValueError('Empirical PSF interpolation round-trip failed')

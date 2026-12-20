@@ -7,7 +7,7 @@ samples. Free-band points, including every nuclear band, are never connected.
 from pathlib import Path
 import numpy as np
 from scipy.ndimage import map_coordinates
-from .sed import FreeBandSED
+from .sed import FreeBandSED, FSPSStellarSED
 from .spatial import PointSource
 from .grouping import component_groups
 
@@ -196,7 +196,16 @@ def plot_component_sed(result, directory, *, title='ChroMorph component SEDs',
             color, marker = ('#a54449', 'o') if point else COMPONENT_STYLES[extended.index(c) % len(COMPONENT_STYLES)]
             draw_points(c.name, [c.name], color, marker, 'PSF' if point and len(point_names) == 1 else c.name)
             if calibrated and not isinstance(c.sed, FreeBandSED) and hasattr(c.sed, 'spectrum'):
-                w, flam = c.sed.spectrum(result.values, c.name, scene.context)
+                # Standard fit plots can reuse an existing physical worker.
+                # Never initialize a new evaluator for a standalone redraw.
+                sed = c.sed
+                engine = getattr(getattr(scene, '_evaluator', None), '_spectral_engine', None)
+                if (engine is not None and type(sed) is FSPSStellarSED
+                        and c.name in engine.backends
+                        and engine._sources.get(c.name, (None,))[0] == id(sed)
+                        and sed.describe() == engine.backends[c.name].describe()):
+                    sed = engine.backends[c.name]
+                w, flam = sed.spectrum(result.values, c.name, scene.context)
                 valid = np.isfinite(w) & np.isfinite(flam)
                 w, flam = np.asarray(w)[valid], np.asarray(flam)[valid]
                 spectra.append((w, flam))

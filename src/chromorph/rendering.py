@@ -13,16 +13,33 @@ class RenderedTotal:
     draw_count: int
 
 
+# Named profiles alter only the two FFT accuracy thresholds. Other GSParams,
+# interpolation and pixel-response conventions retain their reference values.
+ACCURACY_PROFILES = {
+    'fast': dict(folding_threshold=5e-3, maxk_threshold=1e-3),
+    'balanced': dict(folding_threshold=1e-3, maxk_threshold=1e-4),
+    'reference': dict(folding_threshold=1e-4, maxk_threshold=1e-5),
+}
+
+
 class GalSimRenderer:
+    implementation = 'galsim'
     def __init__(self, interpolation_order=5, maximum_fft_size=16384,
-                 folding_threshold=1e-4, maxk_threshold=1e-5):
+                 folding_threshold=None, maxk_threshold=None, *, accuracy='balanced'):
+        if accuracy not in ACCURACY_PROFILES:
+            raise ValueError('Unknown GalSim accuracy profile: '+str(accuracy))
+        defaults=ACCURACY_PROFILES[accuracy]
+        folding_threshold=defaults['folding_threshold'] if folding_threshold is None else float(folding_threshold)
+        maxk_threshold=defaults['maxk_threshold'] if maxk_threshold is None else float(maxk_threshold)
+        if not all(np.isfinite(x) and 0<x<1 for x in (folding_threshold,maxk_threshold)):
+            raise ValueError('GalSim thresholds must be finite and between zero and one')
         try:
             import galsim
         except ImportError as exc:
             raise ImportError('GalSim is required for spatial rendering; install chromorph dependencies') from exc
         self.gs = galsim
         self.interpolation_order = interpolation_order
-        self.configuration = dict(interpolation_order=interpolation_order,
+        self.configuration = dict(accuracy=accuracy, interpolation_order=interpolation_order,
             maximum_fft_size=maximum_fft_size, folding_threshold=folding_threshold, maxk_threshold=maxk_threshold)
         self.gsparams = galsim.GSParams(maximum_fft_size=maximum_fft_size,
             folding_threshold=folding_threshold, maxk_threshold=maxk_threshold)
@@ -32,10 +49,19 @@ class GalSimRenderer:
             draw_attempts=0, draw_seconds=0., convolution_builds=0, convolution_setup_seconds=0.,
             aggregate_fallbacks=0, component_images_materialized=0)
 
+    def validate_domain(self,scene):
+        from .spatial import Sersic
+        for c in scene.components:
+            if isinstance(c,Sersic):
+                p=scene.registry.parameters[scene.registry.resolve(c.name+'.morphology.n')]
+                lo,hi=(p.lower,p.upper) if p.vary else (p.value,p.value)
+                if lo<.3 or hi>6.2:
+                    raise ValueError(f'{c.name}: configured n domain [{lo},{hi}] exceeds GalSim [0.3,6.2]; select and validate an independent full-domain reference. Priors were not changed.')
+
     def __reduce__(self): return (_rebuild_renderer, (self.configuration,))
 
     def cache_token(self):
-        return ('galsim', repr(self.gsparams), self.interpolation_order)
+        return ('galsim', self.configuration['accuracy'], repr(self.gsparams), self.interpolation_order)
 
     def _psf(self, observation):
         p = observation.psf
@@ -58,8 +84,8 @@ class GalSimRenderer:
 
     def _intrinsic(self, morphology, observation):
         started = time.perf_counter()
-        # Preserve the existing validated Gaussian-index limiting workaround.
-        index = .5 if abs(morphology['n']-.5)<1e-10 else morphology['n']
+        # Preserve the continuously specified index; do not quantize cache keys.
+        index = morphology['n']
         intrinsic = self.gs.Sersic(n=index,
             half_light_radius=morphology['re']*np.sqrt(morphology['q']), flux=1., gsparams=self.gsparams)
         self.metrics['intrinsic_constructions'] += 1

@@ -25,7 +25,7 @@ def parameter(spec):
 
 def validate_version(config):
     version=config.get('schema_version',1)
-    if version not in {1,2}:raise ValueError('Unsupported configuration schema version '+str(version))
+    if version not in {1,2,3}:raise ValueError('Unsupported configuration schema version '+str(version))
     if config.get('execution') and version<2:raise ValueError('Execution policy options require schema_version: 2')
     execution=config.get('execution',{})
     _keys(execution,['rendering','compression_after'],'execution')
@@ -39,12 +39,7 @@ def load_config(path):
     _keys(config, ['target', 'data_root', 'observations', 'metadata', 'morphology', 'psf', 'context',
                    'components', 'ties', 'centroid_groups', 'throughputs', 'fitting', 'initial_values', 'schema_version', 'execution'], 'top-level')
     validate_version(config)
-    morphology = config.get('morphology', {})
-    _keys(morphology, ['wavelength_mode', 'centroid_mode', 'renderer'], 'morphology')
-    if morphology.get('wavelength_mode', 'constant') != 'constant' or morphology.get('renderer', 'galsim') != 'galsim':
-        raise ValueError("ChroMorph requires constant morphology and the GalSim renderer")
-    if morphology.get('centroid_mode', 'independent') not in ['independent', 'grouped', 'tied']:
-        raise ValueError("Unknown centroid mode")
+    renderer_options(config)
     psf = config.get('psf', {})
     _keys(psf, ['source', 'already_drizzled'], 'PSF')
     if 'observations' in config:
@@ -61,13 +56,34 @@ def load_config(path):
     return config
 
 
+def renderer_options(config):
+    morphology = config.get('morphology', {})
+    _keys(morphology, ['wavelength_mode', 'centroid_mode', 'renderer', 'galsim'], 'morphology')
+    if morphology.get('wavelength_mode', 'constant') != 'constant' or morphology.get('renderer', 'galsim') != 'galsim':
+        raise ValueError("ChroMorph requires constant morphology and the GalSim renderer")
+    if morphology.get('centroid_mode', 'independent') not in ['independent', 'grouped', 'tied']:
+        raise ValueError("Unknown centroid mode")
+    options=dict(morphology.get('galsim',{}))
+    _keys(options,['accuracy','interpolation_order','maximum_fft_size','folding_threshold','maxk_threshold'],'GalSim')
+    from .rendering import ACCURACY_PROFILES
+    if options.get('accuracy','reference') not in ACCURACY_PROFILES:
+        raise ValueError('Unknown GalSim accuracy profile')
+    # Schemas 1/2 retain historical strict numerics unless explicitly changed.
+    options.setdefault('accuracy','reference' if config.get('schema_version',1)<3 else 'balanced')
+    return options
+
+
 def build_scene(config, observations, *, renderer=None, context=None):
     validate_version(config)
+    options=renderer_options(config)
+    if renderer is None and options:
+        from .rendering import GalSimRenderer
+        renderer=GalSimRenderer(**options)
     fit = config.get('fitting', {})
     _keys(fit, ['optimizer', 'multistart', 'seed', 'max_nfev', 'variable_projection',
                 'background', 'registration', 'calibration', 'compare_sed_modes', 'workers',
                 'method', 'likelihood', 'project_stellar_mass', 'estimate_uncertainty',
-                'checkpoint_directory', 'tolerance', 'objective', 'allow_nuclear_flux_priors', 'sed_workers', 'jacobian', 'max_wall_seconds'], 'fitting')
+                'checkpoint_directory', 'tolerance', 'objective', 'allow_nuclear_flux_priors', 'sed_workers', 'sed_execution', 'spatial_execution', 'jacobian', 'max_wall_seconds'], 'fitting')
     if fit.get('optimizer', 'scipy') not in {'scipy', 'trf', 'L-BFGS-B'}:
         raise ValueError('Use scipy, trf or L-BFGS-B for deterministic fitting')
     if fit.get('compare_sed_modes', False):
@@ -75,7 +91,7 @@ def build_scene(config, observations, *, renderer=None, context=None):
     scene = Scene(observations, context=context or SEDContext(**config.get('context', {})), renderer=renderer,
                   fit_background=fit.get('background', False), fit_registration=fit.get('registration', False),
                   fit_calibration=fit.get('calibration', False),
-                  allow_nuclear_flux_priors=fit.get('allow_nuclear_flux_priors',False),sed_workers=fit.get('sed_workers',1),execution_policy=config.get('execution'))
+                  allow_nuclear_flux_priors=fit.get('allow_nuclear_flux_priors',False),sed_workers=fit.get('sed_workers',1),sed_execution=fit.get('sed_execution','independent'),execution_policy=config.get('execution'))
     try:
         for row in config['components']:
             _keys(row, ['name', 'spatial', 'nuclear', 'sed', 'parameters'], 'component')
@@ -116,6 +132,9 @@ def build_scene(config, observations, *, renderer=None, context=None):
             if name not in scene.registry.parameters or name in scene.registry.ties:
                 raise ValueError('Initial value requires a registered untied parameter: '+name)
             scene.registry.parameters[name] = replace(scene.registry.parameters[name], value=float(value))
+        if fit.get('spatial_execution', 'off') != 'off':
+            from .acceleration import accelerate
+            accelerate(scene, fit['spatial_execution'], workers=fit.get('workers', 1))
         return scene
     except Exception:
         scene.close()
