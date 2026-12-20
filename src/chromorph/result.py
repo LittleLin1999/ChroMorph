@@ -10,13 +10,23 @@ from astropy.io import fits
 from astropy.table import Table
 from .sed import FreeBandSED
 from .grouping import component_groups, grouped_images
+from .observations import sha256
+from .provenance import (json_value as _json, RESULT_SCHEMA_VERSION, MODEL_SCHEMA_VERSION,
+                         model_signature, array_signature)
 
 
-from .provenance import json_value as _json, RESULT_SCHEMA_VERSION, MODEL_SCHEMA_VERSION, model_signature
+def _diagnostic_files(directory):
+    """Check both artifacts, including same-size replacements between writes."""
+    try:
+        return (sha256(directory/'diagnostic.png'), sha256(directory/'diagnostic.pdf'))
+    except OSError:
+        return None
 
 
 class FitResult:
     def __init__(self, scene, values, runs, projected):
+        # Keep one entry shared with shallow plotting views of this fit.
+        self._diagnostic_cache = {}
         self.scene = scene
         self.values = dict(values)
         self.runs = runs
@@ -193,6 +203,26 @@ class FitResult:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
+
+        # Covariance refinement changes SED error bars but leaves these pixels intact.
+        inputs = tuple(
+            (o.name, self.values[f'observation.{o.name}.background'],
+             array_signature(o.data), array_signature(o.mask), array_signature(o.sigma),
+             array_signature(self.models[o.name]))
+            for o in self.scene.observations)
+        key = (directory.resolve(), inputs, repr(dict(plt.rcParams)))
+        cache = self._diagnostic_cache
+        if key not in cache or cache[key] != _diagnostic_files(directory):
+            cache.clear()
+            self._plot_diagnostic(directory)
+            files = _diagnostic_files(directory)
+            if files is not None:
+                cache[key] = files
+        self.plot_sed(directory)
+
+    def _plot_diagnostic(self, directory):
+        import matplotlib.pyplot as plt
+
         scene = self.scene
         fig, axes = plt.subplots(len(scene.observations), 3, figsize=(11, 3*len(scene.observations)), squeeze=False, layout='constrained')
         for row, o in enumerate(scene.observations):
@@ -206,7 +236,6 @@ class FitResult:
                     shown = ax.imshow(np.arcsinh(image/scale), origin='lower', vmin=-1, vmax=top, cmap='magma')
                 ax.set_title(o.name+' '+title); fig.colorbar(shown, ax=ax, fraction=.046)
         fig.savefig(directory/'diagnostic.png', dpi=160); fig.savefig(directory/'diagnostic.pdf'); plt.close(fig)
-        self.plot_sed(directory)
 
     def plot_sed(self, directory, **options):
         """Regenerate only the SED display; never refit or overwrite fit values."""

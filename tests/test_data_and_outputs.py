@@ -67,3 +67,72 @@ def test_same_band_repeated_exposures_share_filter_flux(renderer):
     scene.add_component(clump('a', {'b': 3}))
     assert len([n for n in scene.registry.names() if '.flux.' in n]) == 1
     np.testing.assert_array_equal(*scene.predict()[0].values())
+
+
+def test_covariance_write_reuses_only_diagnostic(tmp_path, renderer, monkeypatch):
+    from copy import copy
+
+    with Scene(observations(), renderer=renderer) as truth:
+        truth.add_component(clump('one', {'blue': 2, 'red': 3}))
+        data = simulate(truth, seed=16)
+    with Scene(data, renderer=renderer) as scene:
+        scene.add_component(clump('one'))
+        fit = scene.fit(multistart=1, estimate_uncertainty=False)
+        # The HST stellar runner makes a fresh shallow plotting view per write.
+        copy(fit).write(tmp_path)
+        assert np.isnan(fits.getdata(tmp_path/'uncertainty.fits', 1)).all()
+        fit.estimate_uncertainty()
+        calls = []
+        monkeypatch.setattr(fit, '_plot_diagnostic', lambda path: pytest.fail('duplicate draw'))
+        monkeypatch.setattr(fit, 'plot_sed', calls.append)
+        copy(fit).write(tmp_path)
+        assert calls == [tmp_path]
+        np.testing.assert_array_equal(fits.getdata(tmp_path/'uncertainty.fits', 1), fit.covariance)
+        assert np.isfinite(fit.covariance).all()
+
+
+def test_diagnostic_invalidation(tmp_path, renderer, monkeypatch):
+    import matplotlib as mpl
+
+    with Scene(observations(), renderer=renderer) as scene:
+        scene.add_component(clump('one'))
+        fit = scene.fit(multistart=1, estimate_uncertainty=False)
+        draws = []
+
+        def draw(path):
+            draws.append(path)
+            for ext in ('png', 'pdf'):
+                (path/f'diagnostic.{ext}').write_bytes(b'figure')
+
+        monkeypatch.setattr(fit, '_plot_diagnostic', draw)
+        monkeypatch.setattr(fit, 'plot_sed', lambda path: None)
+
+        def check_redraw(path=tmp_path):
+            before = len(draws)
+            fit._plots(path)
+            fit._plots(path)
+            assert draws[before:] == [path]
+
+        check_redraw()
+        (tmp_path/'diagnostic.png').unlink()
+        check_redraw()
+        (tmp_path/'diagnostic.pdf').write_bytes(b'broken')
+        check_redraw()
+        fit.models['blue'][0, 0] += 1.
+        check_redraw()
+        fit.values['observation.blue.background'] += .1
+        check_redraw()
+        obs = scene.observations[0]
+        obs.data = obs.data + 1.
+        check_redraw()
+        obs.sigma = 2*obs.sigma
+        check_redraw()
+        obs.mask = obs.mask.copy()
+        obs.mask[0, 0] = False
+        check_redraw()
+        with mpl.rc_context({'axes.titlesize': 21}):
+            check_redraw()
+        check_redraw()
+        other = tmp_path/'other'
+        other.mkdir()
+        check_redraw(other)
