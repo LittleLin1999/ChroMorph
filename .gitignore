@@ -18,3 +18,4 @@ results/
 # Optional local CPython extension
 src/chromorph/_phase*.so
 src/chromorph/_phase*.pyd
+src/chromorph/_sersic_tables*.so

@@ -17,6 +17,7 @@ from chromorph.cache import ExactLRU
 from chromorph.execution import PreparedEvaluator
 from chromorph.rendering import GalSimRenderer
 from chromorph.spatial import Sersic
+from chromorph._sersic import ParallelTables, thread_budget
 
 # Scheduling hints only. Never reduce a requested FFT or truncate a profile.
 MIN_GRID = 1024
@@ -54,6 +55,8 @@ class _CachedConvolution(galsim.Convolution):
 
     The private _drawKImage hook is specific to the tested version.
     """
+    table_checked = False
+
     def _drawKImage(self, image, jac=None):
         if jac is not None or image.array.nbytes > self.kernels.max_bytes:
             return super()._drawKImage(image, jac)
@@ -79,12 +82,13 @@ class _CachedConvolution(galsim.Convolution):
 
 
 class CachedRenderer(GalSimRenderer):
-    def __init__(self, *, cache_mib=128, **options):
+    def __init__(self, *, cache_mib=128, table_threads=0, **options):
         super().__init__(**options)
         self.kernels = ExactLRU(cache_mib * 1024**2, max_entries=64)
         self.products = self.kernels.empty_like()
         self.retain_product = True
         self.stamp_fft = None
+        self.tables = ParallelTables(table_threads)
         self._profiles = ExactLRU(64 * 1024, max_entries=32)
 
     def _convolved(self, morphology, observation):
@@ -104,6 +108,9 @@ class CachedRenderer(GalSimRenderer):
         return obj
 
     def _draw(self, obj, observation, offset=(0., 0.)):
+        if self.tables.threads and type(obj) is _CachedConvolution and not obj.table_checked:
+            self.tables.prepare(obj.obj_list[0])
+            obj.table_checked = True
         reference = super()._draw
         fft = self.stamp_fft
         if (fft is None or fft.disabled or type(obj) is not _CachedConvolution
@@ -127,7 +134,8 @@ class CachedRenderer(GalSimRenderer):
 def _init_worker(options, cache_mib, parallel=False):
     global _renderer, _source
     from ._stamp_fft import worker_fft
-    _renderer = CachedRenderer(cache_mib=cache_mib, **options)
+    threads = thread_budget(_cpu_count(), band_worker=True) if parallel else 0
+    _renderer = CachedRenderer(cache_mib=cache_mib, table_threads=threads, **options)
     _renderer.stamp_fft = worker_fft(parallel)
     # Only the spatial type is needed by GalSimRenderer.render.
     _source = Sersic('unit', None)
@@ -145,9 +153,12 @@ def _draw(morphology, geometry, shift):
     kernel_hits, product_hits = k.hits, p.hits
     fft = _renderer.stamp_fft
     before = fft.draws if fft else 0
+    stats = _renderer.tables.metrics
+    profiles, failures = stats['sersic_table_profiles'], stats['sersic_table_fallbacks']
     image = _renderer.render(_source, morphology, geometry, shift)
     return (image, k.hits - kernel_hits, p.hits - product_hits, k.nbytes + p.nbytes,
-            fft.draws - before if fft else 0, fft.peak_bytes if fft else 0)
+            fft.draws - before if fft else 0, fft.peak_bytes if fft else 0,
+            stats['sersic_table_profiles'] - profiles, stats['sersic_table_fallbacks'] - failures)
 
 
 class _BandEvaluator(PreparedEvaluator):
@@ -164,6 +175,8 @@ class _BandEvaluator(PreparedEvaluator):
                             remote_draws=0, kernel_hits=0,
                             product_hits=0, derivative_batches=0, prefetched_draws=0,
                             peak_cache_bytes_per_worker=0, peak_fft_workspace_bytes_per_worker=0)
+        self.metrics.update(self.renderer.tables.metrics)
+        self.renderer.tables.metrics = self.metrics
         self.binding = self.renderer.cache_token()
         self._sizes = ExactLRU(256*1024, max_entries=256)
 
@@ -247,7 +260,9 @@ class _BandEvaluator(PreparedEvaluator):
             pending.append((requests, job))
         for requests, job in pending:
             for key, result in zip(requests, job.result()):
-                image, kernels, products, size, stamps, workspace = result
+                image, kernels, products, size, stamps, workspace, profiles, failures = result
+                self.metrics['sersic_table_profiles'] += profiles
+                self.metrics['sersic_table_fallbacks'] += failures
                 image.setflags(write=False)
                 self._basis_cache[key] = image
                 self.metrics['render_calls'] += 1
@@ -361,6 +376,9 @@ def accelerate(scene, mode='auto', *, workers=1):
     if scene._evaluator is not None:
         raise ValueError('Enable spatial acceleration before preparing the scene')
     limit = _worker_limit() if mode == 'auto' else 1
+    threads = 0
+    if mode == 'auto' and mp.parent_process() is None and not mp.current_process().daemon:
+        threads = thread_budget(_cpu_count())
     scene.renderer = CachedRenderer(cache_mib=512 if limit == 1 else 128,
-                                    **scene.renderer.configuration)
+                                    table_threads=threads, **scene.renderer.configuration)
     scene._evaluator = _BandEvaluator(scene, limit)

@@ -59,6 +59,12 @@ default is `reference` for unversioned YAML and schemas 1 and 2, and
 The scheduler leaves the configured thresholds and the GalSim grid intact.
 The saved `renderer_configuration` includes the effective thresholds.
 
+### Parallel Sérsic tables
+
+With the [optional macOS extension](SERSIC_TABLES.md), `auto` can compute
+high-index Fourier tables in parallel. Set `CHROMORPH_SERSIC_THREADS=0` to
+keep GalSim's serial tables and the existing FFT and band scheduling.
+
 ### Native rendering of small cutouts
 
 With `auto`, compatible band workers accelerate pixel-integrated PSFs using
