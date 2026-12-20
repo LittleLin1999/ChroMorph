@@ -14,3 +14,7 @@ results/
 *.fits
 
 .runtime/
+
+# Optional local CPython extension
+src/chromorph/_phase*.so
+src/chromorph/_phase*.pyd

@@ -39,6 +39,29 @@ default is `reference` for unversioned YAML and schemas 1 and 2, and
 The scheduler leaves the configured thresholds and the GalSim grid intact.
 The saved `renderer_configuration` includes the effective thresholds.
 
+### Native rendering of small cutouts
+
+With `auto`, compatible band workers accelerate pixel-integrated PSFs using
+a C++ phase loop and the double-precision FFTW library already loaded by
+GalSim 2.8.5. Running `python -m pip install -e .` with a C++ compiler builds
+the optional extension. Reinstall after changing the C++ source. Without
+the extension or the required FFTW symbols, workers use standard GalSim
+draws with the existing template cache.
+
+GalSim chooses the grid, generates the two phase vectors and wraps the
+Nyquist edges. The inverse transform uses every frequency. After all
+column transforms, only rows intersecting the stamp need a real transform.
+Each worker reuses one FFTW workspace (about 72 MiB at 3072 pixels).
+Only images whose longest side spans at most one quarter of the padded
+grid qualify. The worker checks fractional phases at startup and compares
+the first draw of each new plan with a normal draw. Any numerical mismatch
+disables the native path in that worker.
+
+Use `scene.metrics['stamp_fft_draws']` to count accepted native renders.
+`peak_fft_workspace_bytes_per_worker` reports the largest FFTW data buffer.
+The first reference draw per plan adds setup time. Compare timings with
+the same inputs, worker count, cache state and accuracy settings.
+
 ## Full and compressed Gaussian likelihoods
 
 `FullPixelLikelihood` renders the complete scene at each evaluation and reuses

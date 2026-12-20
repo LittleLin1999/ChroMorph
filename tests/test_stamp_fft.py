@@ -1,0 +1,89 @@
+"""Numerical parity, plan reuse and fail-closed behavior of native stamp FFTs."""
+import numpy as np
+import pytest
+
+import galsim
+from chromorph import _stamp_fft as stamp
+from chromorph.acceleration import CachedRenderer
+from chromorph.rendering import GalSimRenderer
+from chromorph.spatial import Sersic
+from conftest import observations
+
+
+def test_unavailable_backend_falls_back(monkeypatch):
+    monkeypatch.setattr(galsim, '__version__', 'unsupported')
+    assert stamp.worker_fft() is None
+    monkeypatch.setattr(galsim, '__version__', '2.8.5')
+    monkeypatch.setattr(stamp.ct, 'CDLL', lambda path: object())
+    assert stamp.worker_fft() is None
+
+
+def test_phase_checks_buffers_and_rounding(monkeypatch):
+    phase = pytest.importorskip('chromorph._phase')
+    image = np.ones((5, 12))
+    x, y = np.ones((1, 12)), np.ones((5, 2))
+    with pytest.raises(ValueError):
+        phase.apply(image, x[:, :-2], y)
+    with pytest.raises(ValueError):
+        phase.apply(image.astype(np.float32), x, y)
+    with pytest.raises((BufferError, ValueError)):
+        phase.apply(image[:, ::2], x, y)
+    image.setflags(write=False)
+    with pytest.raises((BufferError, ValueError)):
+        phase.apply(image, x, y)
+    monkeypatch.setattr(phase, 'apply', lambda *args: None)
+    assert stamp.worker_fft() is None
+
+
+@pytest.fixture
+def renderers():
+    fft = stamp.worker_fft()
+    if fft is None:
+        pytest.skip('Native phase or compatible GalSim FFTW unavailable')
+    fast, direct = CachedRenderer(), GalSimRenderer()
+    fast.stamp_fft = fft
+    for r in (fast, direct):
+        r.gsparams = r.gsparams.withParams(minimum_fft_size=1024)
+    return fast, direct
+
+
+def render_pair(renderers, shape, dx, radius, integrated=True):
+    fast, direct = renderers
+    obs = observations(bands=('blue',), size=shape[0])[0]
+    obs.data = np.zeros(shape)
+    obs.psf.pixel_integrated = integrated
+    component = Sersic('galaxy', None)
+    m = dict(n=1.5, re=radius, q=.72, pa=-17., x=shape[1]/2, y=shape[0]/2)
+    args = component, m, obs, (dx, -.125)
+    expected = direct.render(*args)
+    actual = fast.render(*args)
+    np.testing.assert_array_equal(actual, expected)
+    return actual
+
+
+def test_native_stamp_reuses_plans_across_offsets_and_odd_even_shapes(renderers):
+    fft = renderers[0].stamp_fft
+    first = render_pair(renderers, (25, 24), .137, 2.)
+    saved = first.copy()
+    if fft.disabled:
+        pytest.skip('Local FFTW selected a different rounding order')
+    assert fft.draws == 1
+    plan = fft.plan
+    render_pair(renderers, (25, 24), -.45, 2.1)
+    assert fft.plan is plan
+    np.testing.assert_array_equal(first, saved)
+    render_pair(renderers, (24, 27), -.23, 2.4)
+    assert fft.plan is not plan
+    assert fft.draws == 3
+    render_pair(renderers, (24, 27), .2, 1.5, integrated=False)
+    assert fft.draws == 3
+
+
+def test_first_draw_mismatch_disables_native_path(renderers, monkeypatch):
+    fft = renderers[0].stamp_fft
+    monkeypatch.setattr(stamp._Plan, 'inverse', lambda plan, array, width:
+                        np.full((plan.key[1], width), np.nan))
+    render_pair(renderers, (31, 31), .3, 2.)
+    assert fft.disabled and fft.plan is None and fft.draws == 0
+    render_pair(renderers, (31, 31), .1, 1.9)
+    assert fft.draws == 0

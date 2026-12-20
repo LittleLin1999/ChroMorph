@@ -1,8 +1,8 @@
 """Opt-in, exact GalSim template reuse for multi-band fits.
 
-GalSim remains responsible for choosing the grid, applying the centroid
-phase, Nyquist wrapping, the inverse FFT and cropping. The working set and
-the process pool are local to the prepared scene.
+GalSim chooses the grid, centroid phases and Nyquist wrapping. Compatible
+workers use its FFTW backend for the requested cutout. The working set and
+process pool are local to the prepared scene.
 """
 import multiprocessing as mp
 import os
@@ -35,8 +35,7 @@ def _worker_limit():
 class _CachedConvolution(galsim.Convolution):
     """Cache only before GalSim applies the requested centroid/registration.
 
-    Keep GalSim's grid selection, phases, Nyquist wrapping, inverse FFT and
-    cropping. Its private _drawKImage hook is specific to the tested version.
+    The private _drawKImage hook is specific to the tested version.
     """
     def _drawKImage(self, image, jac=None):
         if jac is not None or image.array.nbytes > self.kernels.max_bytes:
@@ -68,6 +67,16 @@ class CachedRenderer(GalSimRenderer):
         self.kernels = ExactLRU(cache_mib * 1024**2, max_entries=64)
         self.products = self.kernels.empty_like()
         self.retain_product = True
+        self.stamp_fft = None
+
+    def _draw(self, obj, observation, offset=(0., 0.)):
+        reference = super()._draw
+        fft = self.stamp_fft
+        if (fft is None or fft.disabled or type(obj) is not _CachedConvolution
+                or not observation.psf.pixel_integrated):
+            return reference(obj, observation, offset)
+        return fft.draw(obj, observation.data.shape, offset,
+                        lambda: reference(obj, observation, offset))
 
     def _convolve(self, profile, psf):
         if galsim.__version__ != '2.8.5' or not self.kernels.max_bytes:
@@ -83,7 +92,9 @@ class CachedRenderer(GalSimRenderer):
 
 def _init_worker(options, cache_mib):
     global _renderer, _source
+    from ._stamp_fft import worker_fft
     _renderer = CachedRenderer(cache_mib=cache_mib, **options)
+    _renderer.stamp_fft = worker_fft()
     # Only the spatial type is needed by GalSimRenderer.render.
     _source = Sersic('unit', None)
 
@@ -98,8 +109,11 @@ def _draw_batch(geometry, requests):
 def _draw(morphology, geometry, shift):
     k, p = _renderer.kernels, _renderer.products
     kernel_hits, product_hits = k.hits, p.hits
+    fft = _renderer.stamp_fft
+    before = fft.draws if fft else 0
     image = _renderer.render(_source, morphology, geometry, shift)
-    return image, k.hits - kernel_hits, p.hits - product_hits, k.nbytes + p.nbytes
+    return (image, k.hits - kernel_hits, p.hits - product_hits, k.nbytes + p.nbytes,
+            fft.draws - before if fft else 0, fft.peak_bytes if fft else 0)
 
 
 class _BandEvaluator(PreparedEvaluator):
@@ -107,9 +121,9 @@ class _BandEvaluator(PreparedEvaluator):
         super().__init__(model)
         self.limit = min(workers, len(self.observations))
         self.pools = {}
-        self.metrics.update(band_processes=0, remote_draws=0, kernel_hits=0,
+        self.metrics.update(stamp_fft_draws=0, band_processes=0, remote_draws=0, kernel_hits=0,
                             product_hits=0, derivative_batches=0, prefetched_draws=0,
-                            peak_cache_bytes_per_worker=0)
+                            peak_cache_bytes_per_worker=0, peak_fft_workspace_bytes_per_worker=0)
         self.binding = self.renderer.cache_token()
         self._sizes = ExactLRU(256*1024, max_entries=256)
 
@@ -150,13 +164,17 @@ class _BandEvaluator(PreparedEvaluator):
             job = self._pool(i).submit(_draw_batch, geometry, list(requests.values()))
             pending.append((requests, job))
         for requests, job in pending:
-            for key, (image, kernels, products, size) in zip(requests, job.result()):
+            for key, result in zip(requests, job.result()):
+                image, kernels, products, size, stamps, workspace = result
                 image.setflags(write=False)
                 self._basis_cache[key] = image
                 self.metrics['render_calls'] += 1
                 self.metrics['remote_draws'] += 1
+                self.metrics['stamp_fft_draws'] += stamps
                 self.metrics['kernel_hits'] += kernels
                 self.metrics['product_hits'] += products
+                self.metrics['peak_fft_workspace_bytes_per_worker'] = max(
+                    workspace, self.metrics['peak_fft_workspace_bytes_per_worker'])
                 self.metrics['peak_cache_bytes_per_worker'] = max(
                     size, self.metrics['peak_cache_bytes_per_worker'])
 
