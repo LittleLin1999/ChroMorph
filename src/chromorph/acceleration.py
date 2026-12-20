@@ -177,6 +177,12 @@ class _BandEvaluator(PreparedEvaluator):
                             peak_cache_bytes_per_worker=0, peak_fft_workspace_bytes_per_worker=0)
         self.metrics.update(self.renderer.tables.metrics)
         self.renderer.tables.metrics = self.metrics
+        self._stamps = None
+        self._warm_slots = set()
+        directory = os.environ.get('CHROMORPH_STAMP_CACHE')
+        if directory and self.limit > 1:
+            from ._stamp_cache import StampCache
+            self._stamps = StampCache(directory, self.metrics)
         self.binding = self.renderer.cache_token()
         self._sizes = ExactLRU(256*1024, max_entries=256)
 
@@ -240,8 +246,36 @@ class _BandEvaluator(PreparedEvaluator):
             self.metrics['index_processes'] += len(self._index_pools)
         return {i: {k: batches[i].pop(k) for k in keys} for i, keys in indices.items()}
 
+    def _restore_stamps(self, batches):
+        """Remove hits before starting any worker or index helper."""
+        missing = {}
+        for i, requests in list(batches.items()):
+            for key, (m, shift) in list(requests.items()):
+                token, image = self._stamps.lookup(self.observations[i], m, shift, self.renderer)
+                if image is not None:
+                    self._warm_slots.add(i % self.limit)
+                    self._basis_cache[key] = image
+                    del requests[key]
+                elif token is not None:
+                    missing[key] = token
+            if not requests:
+                del batches[i]
+        return missing
+
     def _render_bands(self, batches, indices=None):
+        missing = {}
+        if self._stamps is not None:
+            missing = self._restore_stamps(batches)
+            if not batches:
+                return
+            if indices:
+                indices = {i: [k for k in keys if k in batches[i]]
+                           for i, keys in indices.items() if i in batches}
+                indices = {i: keys for i, keys in indices.items() if keys}
+        if indices:
+            indices = self._split_indices(batches, indices)
         pending = []
+        ready = []
         for i, requests in batches.items():
             obs = self.observations[i]
             # Keep data and QR states in the parent.
@@ -266,6 +300,8 @@ class _BandEvaluator(PreparedEvaluator):
                 image.setflags(write=False)
                 self._basis_cache[key] = image
                 self.metrics['render_calls'] += 1
+                if key in missing:
+                    ready.append((missing[key], image))
                 self.metrics['remote_draws'] += 1
                 self.metrics['stamp_fft_draws'] += stamps
                 if stamps:
@@ -277,9 +313,12 @@ class _BandEvaluator(PreparedEvaluator):
                 self.metrics['peak_cache_bytes_per_worker'] = max(
                     size, self.metrics['peak_cache_bytes_per_worker'])
 
+        if ready:
+            self._stamps.store(ready)
+
     def prefetch_derivatives(self, trials):
         """Group independent finite differences by band before the ordered solves."""
-        if not self.pools or not self._can_dispatch():
+        if not (self.pools or self._warm_slots) or not self._can_dispatch():
             return
         # Restrict temporary results to a small fraction of the image cache.
         budget = min(16 * 1024**2, self._basis_cache.max_bytes // 4)
@@ -293,7 +332,7 @@ class _BandEvaluator(PreparedEvaluator):
                 continue
             shape = {roots[n] for _, n in self._morphology_names[component.name]}
             for i, obs in enumerate(self.observations):
-                if i % self.limit not in self.pools:
+                if i % self.limit not in self.pools and i % self.limit not in self._warm_slots:
                     continue
                 shifts = {roots[n] for n in self._observation_names[obs.name][:2]}
                 for name in shape | shifts:
@@ -317,10 +356,10 @@ class _BandEvaluator(PreparedEvaluator):
                     indices.setdefault(i, []).append(key)
         count = sum(map(len, batches.values()))
         if count > 1:
-            separate = self._split_indices(batches, indices)
-            self._render_bands(batches, separate)
+            before = self.metrics['remote_draws']
+            self._render_bands(batches, indices)
             self.metrics['derivative_batches'] += 1
-            self.metrics['prefetched_draws'] += count
+            self.metrics['prefetched_draws'] += self.metrics['remote_draws'] - before
 
     def unit_template(self, component, observation, values):
         local = super().unit_template
@@ -341,7 +380,7 @@ class _BandEvaluator(PreparedEvaluator):
                 batches[i] = {other: (m, self.registration(obs, values))}
                 required += obs.data.size * 8
         # Keep a registration-only update local until there is a real batch.
-        if ((len(batches) < 2 and not self.pools)
+        if ((len(batches) < 2 and not (self.pools or self._warm_slots))
                 or required > self._basis_cache.max_bytes
                 or not any(self.observations[i] is observation for i in batches)):
             return local(component, observation, values)
@@ -358,6 +397,9 @@ class _BandEvaluator(PreparedEvaluator):
         for pool in self.pools.values():
             pool.shutdown()
         self.pools.clear()
+        self._warm_slots.clear()
+        if self._stamps is not None:
+            self._stamps.close()
         self._stop_index_workers()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:

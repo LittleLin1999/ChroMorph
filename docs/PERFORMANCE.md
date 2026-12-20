@@ -117,6 +117,31 @@ This cache also benefits small local fits. The first reference draw per
 plan adds setup time. Compare timings with the same inputs, worker count,
 cache state and accuracy settings.
 
+### Repeating a fit with large FFTs
+
+For repeated runs on the same machine, set `CHROMORPH_STAMP_CACHE` to a
+private local directory and use `spatial_execution: auto` with one optimizer
+worker. Leave it unset for the default in-memory behavior. The first run
+pays for rendering and disk writes. Subsequent runs can avoid band processes
+and FFTs for matching unit-flux cutouts. New starting points and changed
+data can lead the optimizer to different shapes, reducing reuse. The solver,
+residuals, noise model and uncertainty estimates still run on the current data.
+
+Only cutouts eligible for band workers and at most 128 KiB each are stored.
+Keys include the morphology, shifts, geometry, PSF pixels and metadata,
+renderer settings and local software fingerprint. The parent checks each
+stored image against its key and checksum. A mismatch causes a fresh draw.
+Database errors disable reuse for the evaluator. Inspect `stamp_cache_hits`,
+`stamp_cache_misses` and `stamp_cache_errors` in `scene.metrics` when enabled.
+Only new worker draws count toward `remote_draws` and `prefetched_draws`.
+
+The SQLite file `chromorph-stamps-v1.sqlite3` keeps the newest 2048 inserts
+(up to 256 MiB of pixels plus database overhead and temporary journal space).
+It contains rendered model templates. Use a trusted, local directory.
+Closing the scene or calling `clear_caches()` releases the connection and
+leaves the file available for later fits. To start fresh, choose a new
+directory or remove the file after all users have closed their scenes.
+
 ## Full and compressed Gaussian likelihoods
 
 `FullPixelLikelihood` renders the complete scene at each evaluation and reuses
