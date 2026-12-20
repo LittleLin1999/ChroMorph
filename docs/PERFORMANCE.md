@@ -19,8 +19,8 @@ fitting:
 The default `off` keeps the standard renderer. With `cache`, a single process
 can reuse the Fourier PSF and unshifted convolution on GalSim 2.8.5. Other
 GalSim versions use their standard convolution. With `auto`, small images
-stay local and multiple eligible bands can share up to four persistent
-processes. Eligibility depends on the padded FFT grid (1024 to 3072 pixels),
+stay local and multiple eligible observations can share up to four persistent
+band processes. Eligibility depends on the padded FFT grid (1024 to 3072 pixels),
 so a small cutout with an extended light profile can still benefit. Launch
 Python scripts under an `if __name__ == "__main__":` guard. Interactive
 sessions without a main file fall back to local execution. Setting `workers`
@@ -32,6 +32,26 @@ the original order. Prefetching uses at most 16 MiB of image payload or a
 quarter of the template cache, whichever is smaller. A fitting deadline
 disables Jacobian prefetching. Inspect `scene.metrics` for `band_processes`,
 `remote_draws`, `derivative_batches` and `prefetched_draws`.
+
+A large four-observation fit can use two additional single-threaded helpers
+for Sérsic index derivatives. GalSim can reuse the same expensive Fourier
+table for a given index across a pair of bands. Each band still uses its own
+PSF, coordinate transformation and grid. All finite-difference points and
+linear solves are unchanged.
+
+This path requires GalSim 2.8.5, at least 10 available CPUs and at least
+4 GiB of available memory reported by the optional `psutil` package. Each
+observation must have an index perturbation at n ≥ 5 and at least four
+other eligible draws in the same batch. The first such batch runs on the
+band processes while the helpers start. Missing resource information or
+failed helper startup leaves the original schedule in place. Set
+`CHROMORPH_INDEX_WORKERS=0` before fitting to keep the four-process limit.
+
+Each helper can cache up to 160 MiB of PSF kernels, plus its FFT workspace
+and process overhead. It skips caching one-use convolution products.
+`scene.metrics['index_processes']` counts helpers activated for rendering.
+`index_draws` counts their contribution to `remote_draws`. Both pools shut
+down with the scene.
 
 Keep the same `morphology.galsim.accuracy` for timing comparisons. The
 default is `reference` for unversioned YAML and schemas 1 and 2, and

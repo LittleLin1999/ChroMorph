@@ -174,3 +174,110 @@ def test_fft_thread_budget(monkeypatch, cpus, split):
     with scene_for('auto') as scene:
         assert scene.prepare()._split_columns is split
         assert scene.metrics['fft_threads_per_worker'] == 0
+
+
+def test_index_worker_resource_gates(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import chromorph.acceleration as acc
+
+    monkeypatch.delenv('CHROMORPH_INDEX_WORKERS', raising=False)
+    monkeypatch.setattr(acc.galsim, '__version__', '2.8.5')
+    ram = SimpleNamespace(available=4 * 1024**3)
+    monkeypatch.setitem(sys.modules, 'psutil', SimpleNamespace(virtual_memory=lambda: ram))
+    monkeypatch.setattr(acc, '_cpu_count', lambda: 9)
+    assert not acc._can_split_indices()
+    monkeypatch.setattr(acc, '_cpu_count', lambda: 10)
+    assert acc._can_split_indices()
+    monkeypatch.setenv('CHROMORPH_INDEX_WORKERS', '0')
+    assert not acc._can_split_indices()
+    monkeypatch.delenv('CHROMORPH_INDEX_WORKERS')
+    ram.available -= 1
+    assert not acc._can_split_indices()
+    monkeypatch.setitem(sys.modules, 'psutil', None)
+    assert not acc._can_split_indices()
+
+
+@pytest.mark.parametrize('failed_start', [False, True])
+def test_index_batch_is_optional_and_preserves_order(monkeypatch, failed_start):
+    from concurrent.futures import Future
+    import chromorph.acceleration as acc
+
+    # Separate the scheduling test from the cost of spawning six processes.
+    class Pool:
+        def __init__(self, *args, **kwargs):
+            self.ready = Future()
+            self.closed = False
+
+        def submit(self, fn):
+            return self.ready
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(acc, 'ProcessPoolExecutor', Pool)
+    monkeypatch.setattr(acc, '_worker_limit', lambda: 4)
+    monkeypatch.setattr(acc, '_can_split_indices', lambda: True)
+    with build_scene(dict(fitting=dict(spatial_execution='auto'), components=[]),
+                     observations(('a', 'b', 'c', 'd'))) as scene:
+        e = scene.prepare()
+        batches = {i: dict(enumerate('abcde')) for i in range(4)}
+        indices = {i: [2] for i in range(4)}
+        assert not e._split_indices(batches, {0: [2]})
+        assert not e._split_indices(batches, {i: [1, 2] for i in range(4)})
+        assert not e._index_pools
+        assert not e._split_indices(batches, indices)
+        first, second = e._index_pools
+        first.ready.set_result(1)
+        assert not e._split_indices(batches, indices)
+        assert all(list(batch.values()) == list('abcde') for batch in batches.values())
+        if failed_start:
+            second.ready.set_exception(RuntimeError('initializer failed'))
+            assert not e._split_indices(batches, indices)
+            assert not e._split_indices(batches, indices)
+            assert not e._index_pools and scene.metrics['index_processes'] == 0
+            assert all(list(batch.values()) == list('abcde') for batch in batches.values())
+        else:
+            second.ready.set_result(2)
+            separate = e._split_indices(batches, indices)
+            assert separate == {i: {2: 'c'} for i in range(4)}
+            assert all(list(batch.values()) == list('abde') for batch in batches.values())
+            assert scene.metrics['index_processes'] == 2
+    assert first.closed and second.closed and not e._index_pools
+
+
+def test_index_workers_preserve_full_jacobian(monkeypatch):
+    import chromorph.acceleration as acc
+    from chromorph.objectives import ProfiledObjective
+
+    monkeypatch.setattr(acc, '_worker_limit', lambda: 4)
+    monkeypatch.setattr(acc, '_can_split_indices', lambda: True)
+    monkeypatch.setattr(acc, 'MIN_GRID', 1)
+
+    def make_scene(mode):
+        obs = observations(('a', 'b', 'c', 'd'), size=24)
+        for i, o in enumerate(obs):
+            o.data[5+i, 4] = 1.
+            o.matrix[0, 1] = .001*i
+            o.psf.image = np.roll(o.psf.image, i, axis=1)
+        pars = dict(n=dict(value=5.1, min=.3, max=6.2), re=dict(value=.4, min=.1, max=1.))
+        cfg = dict(schema_version=3, fitting=dict(spatial_execution=mode, registration=True),
+                   components=[dict(name='s', spatial='sersic', sed=dict(model='free'), parameters=pars)])
+        return build_scene(cfg, obs)
+
+    with make_scene('auto') as scene, make_scene('off') as ref:
+        obj, direct = ProfiledObjective(scene), ProfiledObjective(ref)
+        x = scene.registry.initial(obj.names)
+        np.testing.assert_array_equal(obj.jacobian(x), direct.jacobian(x))
+        e = scene.prepare()
+        assert len(e._index_startup) == 2 and scene.metrics['index_draws'] == 0
+        for job in e._index_startup:
+            job.result(timeout=60)
+        x[obj.names.index('s.morphology.x')] += .125
+        np.testing.assert_array_equal(obj.jacobian(x), direct.jacobian(x))
+        assert scene.metrics['index_draws'] == 4
+        assert scene.metrics['render_calls'] == ref.metrics['render_calls']
+        assert obj.projection.metrics['solves'] == direct.projection.metrics['solves']
+        np.testing.assert_array_equal(obj.jacobian(x), direct.jacobian(x))
+        assert scene.metrics['index_draws'] == 4
+    assert not e.pools and not e._index_pools

@@ -29,6 +29,18 @@ def _cpu_count():
     return getattr(os, 'process_cpu_count', os.cpu_count)() or 1
 
 
+def _can_split_indices():
+    # Two single-threaded helpers in addition to four dual-threaded band workers.
+    if (_cpu_count() < 10 or galsim.__version__ != '2.8.5'
+            or os.environ.get('CHROMORPH_INDEX_WORKERS') == '0'):
+        return False
+    try:
+        import psutil
+        return psutil.virtual_memory().available >= 4 * 1024**3
+    except (ImportError, OSError, NotImplementedError):
+        return False
+
+
 def _worker_limit():
     main = getattr(sys.modules.get('__main__'), '__file__', None)
     if (not main or not os.path.isfile(main) or mp.parent_process() is not None
@@ -121,10 +133,10 @@ def _init_worker(options, cache_mib, parallel=False):
     _source = Sersic('unit', None)
 
 
-def _draw_batch(geometry, requests):
+def _draw_batch(geometry, requests, retain=True):
     # The unperturbed model serves all position shifts. Avoid copying large
     # one-use shape perturbations into that same Fourier cache.
-    _renderer.retain_product = len(requests) == 1
+    _renderer.retain_product = retain and len(requests) == 1
     return [_draw(m, geometry, shift) for m, shift in requests]
 
 
@@ -144,8 +156,12 @@ class _BandEvaluator(PreparedEvaluator):
         self.limit = min(workers, len(self.observations))
         self._split_columns = self.limit > 1 and _cpu_count() >= 2 * self.limit
         self.pools = {}
+        self._index_pools = []
+        self._index_startup = []
+        self._index_disabled = False
         self.metrics.update(stamp_fft_draws=0, fft_threads_per_worker=0,
-                            band_processes=0, remote_draws=0, kernel_hits=0,
+                            band_processes=0, index_processes=0, index_draws=0,
+                            remote_draws=0, kernel_hits=0,
                             product_hits=0, derivative_batches=0, prefetched_draws=0,
                             peak_cache_bytes_per_worker=0, peak_fft_workspace_bytes_per_worker=0)
         self.binding = self.renderer.cache_token()
@@ -177,14 +193,56 @@ class _BandEvaluator(PreparedEvaluator):
         return (self.limit > 1 and type(self.renderer) is CachedRenderer
                 and self.renderer.cache_token() == self.binding and self._basis_cache.max_bytes > 0)
 
-    def _render_bands(self, batches):
+    def _split_indices(self, batches, indices):
+        """Overlap GalSim's expensive new-index tables with fixed-index draws."""
+        if (self.limit != 4 or len(self.observations) != 4 or len(indices) != 4
+                or any(len(batches[i]) - len(keys) < 4 for i, keys in indices.items())):
+            return {}
+        if self._index_disabled:
+            return {}
+        if not self._index_pools:
+            if not _can_split_indices():
+                return {}
+            # Start helpers alongside the first qualifying batch. Keep using
+            # the original four workers until both initializers have finished.
+            try:
+                for _ in range(2):
+                    pool = ProcessPoolExecutor(
+                        1, mp_context=mp.get_context('spawn'), initializer=_init_worker,
+                        initargs=(self.renderer.configuration, 160, False))
+                    self._index_pools.append(pool)
+                    self._index_startup.append(pool.submit(os.getpid))
+            except (OSError, RuntimeError):
+                self._stop_index_workers()
+                self._index_disabled = True
+            return {}
+        if self._index_startup:
+            if not all(job.done() for job in self._index_startup):
+                return {}
+            if any(job.exception() is not None for job in self._index_startup):
+                self._stop_index_workers()
+                self._index_disabled = True
+                return {}
+            self._index_startup.clear()
+            self.metrics['index_processes'] += len(self._index_pools)
+        return {i: {k: batches[i].pop(k) for k in keys} for i, keys in indices.items()}
+
+    def _render_bands(self, batches, indices=None):
         pending = []
         for i, requests in batches.items():
             obs = self.observations[i]
-            # Send each band's PSF once, keeping data and QR states in the parent.
+            # Keep data and QR states in the parent.
             geometry = SimpleNamespace(data=SimpleNamespace(shape=obs.data.shape),
                                        matrix=obs.matrix, offset=obs.offset,
                                        psf=obs.psf, pixel_scale=obs.pixel_scale)
+            if indices and i in indices:
+                # Pair bands deterministically. Both use the same new index and can
+                # share its GalSim table, but each still renders its own PSF and WCS.
+                group = indices[i]
+                pool = self._index_pools[i % len(self._index_pools)]
+                job = pool.submit(_draw_batch, geometry, list(group.values()), False)
+                pending.append((group, job))
+                self.metrics['index_draws'] += len(group)
             job = self._pool(i).submit(_draw_batch, geometry, list(requests.values()))
             pending.append((requests, job))
         for requests, job in pending:
@@ -205,12 +263,13 @@ class _BandEvaluator(PreparedEvaluator):
                     size, self.metrics['peak_cache_bytes_per_worker'])
 
     def prefetch_derivatives(self, trials):
-        """Group independent finite differences by band in existing workers."""
+        """Group independent finite differences by band before the ordered solves."""
         if not self.pools or not self._can_dispatch():
             return
         # Restrict temporary results to a small fraction of the image cache.
         budget = min(16 * 1024**2, self._basis_cache.max_bytes // 4)
         batches = {}
+        indices = {}
         roots = self.registry.layout.roots
         self._plans()
         affected = {}
@@ -239,9 +298,12 @@ class _BandEvaluator(PreparedEvaluator):
                 if budget < 0:
                     return
                 batches.setdefault(i, {})[key] = (m, self.registration(obs, values))
+                if m['n'] >= 5 and name == roots[component.name+'.morphology.n']:
+                    indices.setdefault(i, []).append(key)
         count = sum(map(len, batches.values()))
         if count > 1:
-            self._render_bands(batches)
+            separate = self._split_indices(batches, indices)
+            self._render_bands(batches, separate)
             self.metrics['derivative_batches'] += 1
             self.metrics['prefetched_draws'] += count
 
@@ -271,10 +333,17 @@ class _BandEvaluator(PreparedEvaluator):
         self._render_bands(batches)
         return self._basis_cache[key]
 
+    def _stop_index_workers(self):
+        for pool in self._index_pools:
+            pool.shutdown()
+        self._index_pools.clear()
+        self._index_startup.clear()
+
     def clear_caches(self):
         for pool in self.pools.values():
             pool.shutdown()
         self.pools.clear()
+        self._stop_index_workers()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:
             self.renderer._profiles.clear()
