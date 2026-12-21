@@ -6,7 +6,7 @@ Compare both methods with the same starting points before using the
 faster mode for inference. Derivatives can change iteration counts,
 the selected local minimum and the reported uncertainties.
 
-This option targets local fits with one observation per band, fixed
+This option targets fits with one observation per band, fixed
 calibration and independently projected FreeBandSED fluxes. A fixed or
 projected background, tied centroids, masks, fixed Gaussian whitening
 and varying registration are supported. The method keeps the existing
@@ -16,10 +16,21 @@ including the residual-dependent term. It therefore avoids a full bounded
 linear solve at every perturbed point. It still renders changed templates.
 Covariance estimation uses the usual separate full-parameter differences.
 
-The original Jacobian is used for unsupported layouts, active amplitude
-bounds, predicted bound crossings, poorly conditioned designs, explicit
-derivative workers, active band pools and wall-time budgets. A predicted
-crossing is a first-order check, not a guarantee of a constant active set.
+When a flux or background is at a bound, the first Jacobian at each
+start uses the original bounded solves. So does any change in the set of
+active bounds. While that set stays fixed, only the interior amplitudes
+enter the QR solve. A bound amplitude still contributes to the spatial
+derivative at its fixed value. The method checks the sign of each active
+constraint multiplier at the base point and at the predicted difference
+steps. A weak multiplier or predicted bound crossing triggers a full
+bounded Jacobian. These first-order checks cannot guarantee an unchanged
+active set or convergence to the same minimum.
+
+Parallel band rendering uses the existing derivative prefetch batches.
+Each start with an active band pool or warm disk cache uses the original
+first Jacobian. Explicit optimizer derivative workers, a wall-time budget,
+unsupported layouts or a poorly conditioned free block still fall back.
+
 See `result.performance["jacobian"]` for `projected_jacobians` and
 `projection_fallbacks`. Missing counters mean zero. A fallback can incur
 extra work and does not necessarily reproduce a full default run after

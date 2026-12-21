@@ -37,6 +37,7 @@ class ProfiledObjective:
         self.revision=self.registry.revision;self._state=None;self.best=None
         self.max_wall_seconds=max_wall_seconds;self.started=time.perf_counter();self.likelihood=likelihood
         self.metrics=dict(evaluations=0,jacobians=0,base_cache_hits=0,derivative_evaluations=0)
+        self.previous_bounds = None
         self.workers=None
         if workers!=1:
             self.workers=self.evaluator.derivative_workers(self.names,self.projection.names,workers,

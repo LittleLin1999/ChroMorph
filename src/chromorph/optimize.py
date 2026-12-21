@@ -49,6 +49,7 @@ def fit_scene(scene,*,optimizer='trf',multistart=3,seed=0,max_nfev=300,variable_
     runs=[]
     try:
         for index in range(multistart):
+            objective.previous_bounds = None
             start=initial.copy()
             if index:start=np.clip(start+rng.normal(size=len(start))*.3*scale,lo+1e-10,hi-1e-10)
             first=dict(zip(names,map(float,start)))

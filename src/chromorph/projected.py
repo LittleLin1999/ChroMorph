@@ -23,17 +23,24 @@ def projected_jacobian(objective, vector):
             return None
 
     base = objective.evaluate(vector, residual=True)
-    if getattr(e, 'pools', None) or getattr(e, '_warm_slots', None):
-        return None
     values = base.values
-    # A bound can change the active block discontinuously. Leave all
-    # one-sided decisions to the original bounded solver in that case.
+    active = {}
     for name in projected:
         p = objective.registry.parameters[name]
-        if not p.lower < values[name] < p.upper:
-            return None
+        if values[name] <= p.lower or values[name] >= p.upper:
+            active[name] = 1 if values[name] <= p.lower else -1
+    previous = objective.previous_bounds
+    objective.previous_bounds = active
+    parallel = getattr(e, 'pools', None) or getattr(e, '_warm_slots', None)
+    # Use a full bounded step to establish the active set and start any
+    # parallel batch. Recheck after a constraint enters or leaves the set.
+    if (previous is None and (parallel or active)) or (previous is not None and active != previous):
+        return None
     points, steps = objective.difference_points(vector)
     trials = [objective.registry.unpack(point, objective.names) for point in points]
+    prefetch = getattr(e, 'prefetch_derivatives', None)
+    if prefetch is not None:
+        prefetch(zip(objective.names, trials))
     columns = {n: i for i, n in enumerate(objective.names)}
     jac = np.zeros((len(base.residual), len(points)))
     row = 0
@@ -65,25 +72,35 @@ def projected_jacobian(objective, vector):
             design.append(e.whiten(o, np.ones(len(residual))))
             rhs.append(np.zeros(len(points)))
 
-        # For r = y - X a differentiate X.T r = 0. With X = Q R,
-        # subtract Q (Q.T raw + R^-T dX.T r) from the fixed-amplitude
-        # derivative. Flux columns use detector units, so the constant
-        # calibration factor is absorbed into a, not into X.
-        q, r = np.linalg.qr(np.column_stack(design), mode='reduced')
-        if r.shape[0] != r.shape[1] or np.linalg.cond(r) > 1.e8:
-            return None
-        adjustment = q.T @ raw + np.linalg.solve(r.T, np.asarray(rhs))
-        # Reject steps predicted to cross a bound even from the interior.
-        change = np.linalg.solve(r, adjustment) * steps
         names = [f'{c.name}.flux.{o.band}' for c in e.components]
         if sky in projected:
             names.append(sky)
-        for name, delta in zip(names, change):
-            p = objective.registry.parameters[name]
-            predicted = values[name] + delta / (1. if name == sky else scale)
-            if np.any(predicted <= p.lower) or np.any(predicted >= p.upper):
+        free = [i for i, name in enumerate(names) if name not in active]
+        if free:
+            # Differentiate X.T r = 0 only on the interior columns.
+            q, r = np.linalg.qr(np.column_stack([design[i] for i in free]), mode='reduced')
+            if r.shape[0] != r.shape[1] or np.linalg.cond(r) > 1.e8:
                 return None
-        raw -= q @ adjustment
+            adjustment = q.T @ raw + np.linalg.solve(r.T, np.asarray(rhs)[free])
+            change = np.linalg.solve(r, adjustment) * steps
+            for i, delta in zip(free, change):
+                name = names[i]
+                p = objective.registry.parameters[name]
+                predicted = values[name] + delta / (1. if name == sky else scale)
+                if np.any(predicted <= p.lower) or np.any(predicted >= p.upper):
+                    return None
+            raw -= q @ adjustment
+        for i, name in enumerate(names):
+            if name not in active:
+                continue
+            # Lower bounds need X.T r < 0, upper bounds X.T r > 0.
+            # Check the multiplier both here and at every predicted step.
+            column = design[i]
+            margin = 1.e-10 * np.linalg.norm(column) * max(1., np.linalg.norm(residual))
+            dual = column @ residual
+            predicted = dual + (rhs[i] + column @ raw) * steps
+            if active[name]*dual >= -margin or np.any(active[name]*predicted >= -margin):
+                return None
     if row < len(base.residual):
         for j, trial in enumerate(trials):
             jac[row:, j] = (objective.registry.prior_residuals(trial) - base.residual[row:]) / steps[j]
