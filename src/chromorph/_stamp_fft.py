@@ -189,12 +189,11 @@ class StampFFT:
         return result
 
 
-def worker_fft(parallel=False):
+def checked_phase():
     if galsim.__version__ != '2.8.5':
         return None
     try:
         from . import _phase
-        fftw = _FFTW()
     except (ImportError, OSError, AttributeError):
         return None
     # Include a fractional phase even if the first science target is centered.
@@ -206,4 +205,15 @@ def worker_fft(parallel=False):
     _shift(_phase, probe, pos)
     if not np.array_equal(probe.array, expected.array):
         return None
-    return StampFFT(fftw, _phase, parallel)
+    return _phase
+
+
+def worker_fft(parallel=False):
+    phase = checked_phase()
+    if phase is None:
+        return None
+    try:
+        fftw = _FFTW()
+    except (OSError, AttributeError):
+        return None
+    return StampFFT(fftw, phase, parallel)

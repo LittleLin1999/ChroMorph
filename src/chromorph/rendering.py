@@ -117,6 +117,9 @@ class GalSimRenderer:
         self.metrics['convolution_setup_seconds']+=time.perf_counter()-started
         return obj
 
+    def _draw_fft(self, obj, profile, image, pos):
+        profile.drawFFT(image)
+
     def _draw(self, obj, observation, offset=(0.,0.)):
         ny,nx=observation.data.shape
         started=time.perf_counter();self.metrics['draw_attempts']+=1
@@ -133,7 +136,7 @@ class GalSimRenderer:
                 if profile.is_analytic_x:
                     profile.drawReal(image)
                 else:
-                    profile.drawFFT(image)
+                    self._draw_fft(obj, profile, image, pos)
                 return image.array
             image=obj.drawImage(nx=nx,ny=ny,scale=1.,
                 offset=self.gs.PositionD(float(offset[0]),float(offset[1])),

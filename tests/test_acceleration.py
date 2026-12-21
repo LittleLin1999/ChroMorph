@@ -281,3 +281,55 @@ def test_index_workers_preserve_full_jacobian(monkeypatch):
         np.testing.assert_array_equal(obj.jacobian(x), direct.jacobian(x))
         assert scene.metrics['index_draws'] == 4
     assert not e.pools and not e._index_pools
+
+
+@pytest.mark.parametrize('shape', [(25, 24), (24, 25), (31, 31), (64, 64)])
+def test_local_phases_and_exact_product_keys(shape, monkeypatch):
+    from chromorph import _stamp_fft
+    from chromorph.spatial import Sersic
+
+    with scene_for('cache') as scene:
+        renderer = scene.renderer
+        if renderer._phase is None:
+            pytest.skip('Compatible native phases unavailable')
+        shifts = []
+        original = _stamp_fft._shift
+
+        def record(phase, image, pos):
+            shifts.append((pos.x, pos.y))
+            return original(phase, image, pos)
+
+        monkeypatch.setattr(_stamp_fft, '_shift', record)
+        direct = GalSimRenderer()
+        component = Sersic('galaxy', None)
+        m = dict(n=1.6, re=1.8, q=.73, pa=32., x=12.125, y=11.3)
+        obs = scene.observations[0]
+        obs.data = np.zeros(shape)
+
+        def check(shift):
+            args = component, m, obs, shift
+            np.testing.assert_array_equal(renderer.render(*args), direct.render(*args))
+
+        check((0., 0.))
+        check((.125, -.87))
+        assert renderer.products.hits == 1
+        obs.matrix = np.array([[1., 1.e-9], [-2.e-9, 1.]])
+        check((.125, -.87))
+        obs.psf.image = np.roll(obs.psf.image, 1, axis=1)
+        check((.125, -.87))
+        m['re'] += 1.e-9
+        check((.125, -.87))
+        assert renderer.products.hits == 1 and len(shifts) == 5
+        obs.psf.pixel_integrated = False
+        check((0., 0.))
+        assert len(shifts) == 5
+
+
+def test_local_phase_probe_mismatch_falls_back(monkeypatch):
+    phase = pytest.importorskip('chromorph._phase')
+    monkeypatch.setattr(phase, 'apply', lambda *args: None)
+    with scene_for('cache') as scene, scene_for('off') as reference:
+        assert scene.renderer._phase is None
+        values = scene.registry.unpack()
+        values['s.morphology.x'] += .37
+        np.testing.assert_array_equal(scene.residual(values), reference.residual(values))

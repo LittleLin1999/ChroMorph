@@ -56,14 +56,18 @@ class _CachedConvolution(galsim.Convolution):
     The private _drawKImage hook is specific to the tested version.
     """
     table_checked = False
+    cache_keys = None
 
     def _drawKImage(self, image, jac=None):
         if jac is not None or image.array.nbytes > self.kernels.max_bytes:
             return super()._drawKImage(image, jac)
         source, psf = self.obj_list
-        # GalSim object equality includes transformations and GSParams.
-        grid = (psf, image.bounds, image.scale, image.dtype)
-        key = (grid, source)
+        # Single-component profiles already have exact, immutable constructor
+        # keys. Avoid repeatedly hashing GalSim transformations and GSParams.
+        # Aggregate profiles still use GalSim equality.
+        source_key, psf_key = self.cache_keys or (source, psf)
+        grid = (psf_key, image.bounds, image.scale, image.dtype)
+        key = (grid, source_key)
         saved = self.products.get(key)
         if saved is not None:
             image.array[:] = saved
@@ -88,6 +92,7 @@ class CachedRenderer(GalSimRenderer):
         self.products = self.kernels.empty_like()
         self.retain_product = True
         self.stamp_fft = None
+        self._phase = None
         self.tables = ParallelTables(table_threads)
         self._profiles = ExactLRU(64 * 1024, max_entries=32)
 
@@ -102,10 +107,23 @@ class CachedRenderer(GalSimRenderer):
         obj = self._profiles.get(key)
         if obj is None:
             obj = super()._convolved(morphology, observation)
+            if type(obj) is _CachedConvolution:
+                obj.cache_keys = key[:5], key[5:]
             self._profiles[key] = obj
         if type(obj) is _CachedConvolution:
             obj.retain_product = self.retain_product
         return obj
+
+    def _draw_fft(self, obj, profile, image, pos):
+        if self._phase is None or type(obj) is not _CachedConvolution or not (pos.x or pos.y):
+            return super()._draw_fft(obj, profile, image, pos)
+        from ._stamp_fft import _shift
+        # The local renderer keeps GalSim's FFT planning and Nyquist wrapping.
+        # Only the translation is separated from the unshifted convolution.
+        kimage, size = profile.drawFFT_makeKImage(image)
+        obj._drawKImage(kimage)
+        _shift(self._phase, kimage, pos)
+        profile.drawFFT_finish(image, kimage, size, False)
 
     def _draw(self, obj, observation, offset=(0., 0.)):
         if self.tables.threads and type(obj) is _CachedConvolution and not obj.table_checked:
@@ -425,4 +443,6 @@ def accelerate(scene, mode='auto', *, workers=1):
         threads = thread_budget(_cpu_count())
     scene.renderer = CachedRenderer(cache_mib=512 if limit == 1 else 128,
                                     table_threads=threads, **scene.renderer.configuration)
+    from ._stamp_fft import checked_phase
+    scene.renderer._phase = checked_phase()
     scene._evaluator = _BandEvaluator(scene, limit)
