@@ -131,10 +131,12 @@ class CachedRenderer(GalSimRenderer):
         return obj
 
 
-def _init_worker(options, cache_mib, parallel=False):
+def _init_worker(options, cache_mib, parallel=False, index_worker=False):
     global _renderer, _source
     from ._stamp_fft import worker_fft
-    threads = thread_budget(_cpu_count(), band_worker=True) if parallel else 0
+    threads = thread_budget(_cpu_count(), band_worker=True) if parallel or index_worker else 0
+    if index_worker and threads:
+        threads = 1  # Use the native integral without competing for band CPUs.
     _renderer = CachedRenderer(cache_mib=cache_mib, table_threads=threads, **options)
     _renderer.stamp_fft = worker_fft(parallel)
     # Only the spatial type is needed by GalSimRenderer.render.
@@ -228,7 +230,7 @@ class _BandEvaluator(PreparedEvaluator):
                 for _ in range(2):
                     pool = ProcessPoolExecutor(
                         1, mp_context=mp.get_context('spawn'), initializer=_init_worker,
-                        initargs=(self.renderer.configuration, 160, False))
+                        initargs=(self.renderer.configuration, 160, False, True))
                     self._index_pools.append(pool)
                     self._index_startup.append(pool.submit(os.getpid))
             except (OSError, RuntimeError):

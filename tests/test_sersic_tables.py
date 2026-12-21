@@ -126,3 +126,33 @@ def test_large_sheared_grid_preserves_coordinates_and_padding(shape):
         return data
 
     assert draw_grid(test).tobytes() == draw_grid(ref).tobytes()
+
+
+@pytest.mark.parametrize("index,spacing,threads", [(3.5, 2, 2), (4.8670001, 1, 2), (6.2, 1, 1)])
+def test_spline_across_frequency_range(index, spacing, threads):
+    if tables._extension() is None:
+        pytest.skip("Matching optional native Sérsic extension unavailable")
+    params = galsim.GSParams(table_spacing=spacing, maxk_threshold=1.e-4)
+    options = dict(n=index, half_light_radius=1.7, gsparams=params)
+    ref, test = galsim.Sersic(**options), galsim.Sersic(**options)
+    engine = tables.ParallelTables(threads)
+    engine.prepare(test)
+    assert engine.metrics["sersic_table_profiles"] == 1
+    assert test.maxk == ref.maxk and test.stepk == ref.stepk
+    # Include DC, both analytic tails, and samples between spline knots.
+    radii = np.r_[0., np.geomspace(1.e-8, 1.e6, 2048)]
+    grid = [galsim.PositionD(.6 * r, .8 * r)._p for r in radii]
+
+    def spectrum(obj):
+        return np.array([obj._sbp.kValue(k) for k in grid])
+
+    assert spectrum(test).tobytes() == spectrum(ref).tobytes()
+
+
+@pytest.mark.parametrize("setting", ["table_spacing", "kvalue_accuracy"])
+def test_no_zero_step_in_native_or_reference_loop(setting, monkeypatch):
+    params = galsim.GSParams(**{setting: 0})
+    source = galsim.Sersic(4., half_light_radius=1., gsparams=params)
+    monkeypatch.setattr(tables, "_checked", lambda *args: pytest.fail("Started invalid grid"))
+    with pytest.raises(ValueError, match="positive"):
+        tables.ParallelTables(2).prepare(source)

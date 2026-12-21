@@ -82,6 +82,11 @@ class ParallelTables:
         profile = getattr(source, "original", source)
         if type(profile) is not galsim.Sersic or profile.n < 3.5 or profile.trunc:
             return
+        # GalSim 2.8.5 converts table_spacing to an integer. A zero log-k
+        # increment would also hang the reference path, so reject it first.
+        params = profile.gsparams
+        if params.table_spacing <= 0 or not params.kvalue_accuracy > 0:
+            raise ValueError("Sérsic tables require positive table_spacing and kvalue_accuracy")
         try:
             module = _checked(self.threads, profile.gsparams)
             if module is not None:

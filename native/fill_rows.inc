@@ -1,7 +1,7 @@
 // GalSim 2.8.5 uses a read-only index calculation for uniformly spaced
 // log-k spline nodes. Other spacings can use a mutable lookup cursor.
 // maxK() has already finalized this untruncated profile's table.
-if (n >= 1024 && m >= 512 && gsparams.table_spacing == 1. &&
+if (table_threads > 1 && n >= 1024 && m >= 512 && gsparams.table_spacing == 1. &&
     gsparams.kvalue_accuracy == 1.e-5) {
     std::array<std::exception_ptr, 2> errors{};
     auto fill = [&](size_t lane) {

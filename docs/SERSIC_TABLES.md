@@ -5,16 +5,27 @@ independent Hankel integrals concurrently. The extension preserves GalSim's
 frequency sequence, integration tolerances, stopping rule, spline construction
 and ordered sums. It also splits large sheared Fourier images across
 two tasks when the default log-frequency spacing permits read-only spline
-lookup. Each task retains the original order of coordinate additions. It may compute unused samples at the end of a batch.
+lookup. Each task retains the original order of coordinate additions.
+The last integration batch can include unused samples.
 The cache uses the original, continuous Sérsic index.
+
+The native integrator calls the Sérsic radial function directly. Each
+thread owns the adaptive integrator for Bessel order zero. At build time
+the extension takes the natural spline solver and interpolation expression
+from the pinned GalSim source. Its private table checks uniform spacing and
+uses GalSim's endpoint checks, division and index rounding. Nonpositive
+table spacing or k-value accuracy would prevent a valid frequency grid.
+The accelerated renderer raises an error before entering either integration
+loop for these settings.
 
 ## When it runs
 
 Select `fitting.spatial_execution: auto` and `fitting.workers: 1`.
 Only untruncated GalSim profiles with n ≥ 3.5 are eligible. With four or
 more CPUs, the local renderer uses up to eight parallel tasks. Band workers
-with split FFTs use up to two. Index helpers, nested fitting processes,
-`off` and `cache` retain standard GalSim tables.
+with split FFTs use up to two. Each index helper uses the native integral and
+spline on a single thread, without speculative samples or row splitting.
+Nested fitting processes, `off` and `cache` retain standard GalSim tables.
 
 Set `CHROMORPH_SERSIC_THREADS` before creating the scene to cap the number
 of concurrent integrals per process. A value of 0 or 1 disables this

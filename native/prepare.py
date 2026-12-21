@@ -27,10 +27,32 @@ def prepare(archives, destination):
         root = "galsim-2.8.5/src/"
         hankel = source.extractfile(root + "math/Hankel.cpp").read().decode()
         sersic = source.extractfile(root + "SBSersic.cpp").read().decode()
+        table = source.extractfile(root + "Table.cpp").read().decode()
+        header = source.extractfile("galsim-2.8.5/include/galsim/SBSersicImpl.h").read().decode()
 
-    # AdaptiveHankelIntegrator grows its working arrays during integration.
-    # Never share that mutable scratch space between dispatch threads.
-    hankel = hankel.replace("static std::map", "static thread_local std::map")
+    # Use the upstream natural-spline solver and interpolation expression
+    # verbatim, in a private class with no virtual calls on the hot path.
+    begin = table.index("        double _interp(", table.index("    class TSpline :"))
+    end = table.index("        double integ_step(", begin)
+    solver = table.index("    void TSpline::setupSpline()")
+    finish = table.index("    class TGSInterpolant", solver)
+    notice = table[:table.index("*/") + 2]
+    methods = table[begin:end] + table[solver:finish].replace("TSpline::", "")
+    (out / "spline.inc").write_text(notice + "\n" + methods)
+    (out / "ChroSersicImpl.h").write_text(header.replace("mutable TableBuilder _ft",
+                                                       "mutable ChroSpline _ft"))
+    sersic = sersic.replace('"SBSersicImpl.h"', '"ChroSersicImpl.h"')
+
+    # Only the two Ogata integrator classes are needed for positive k.
+    # Keep the original includes, namespaces and copyright notice.
+    hankel = (hankel[:hankel.index("    // Integrand class")]
+              + hankel[hankel.index("    class HankelIntegrator"):hankel.index("    double hankel_inf(")]
+              + "}\n}\n")
+    # Keep the adaptive algorithm intact and specialize both inner calls
+    # for the untruncated Sersic radial function.
+    hankel = hankel.replace("double integrate(const std::function<double(double)> f,",
+                            "template<class F> double integrate(const F& f,")
+    sersic = sersic.replace("class SersicRadialFunction:", "class SersicRadialFunction final:")
     (out / "Hankel.inc").write_text(hankel)
     # Only untruncated profiles reach this private class. Preserve the
     # upstream table construction and replace its single quadrature call.

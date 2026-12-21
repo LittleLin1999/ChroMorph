@@ -16,8 +16,6 @@
 #define SersicIntegratedFlux ChroSersicIntegratedFlux
 #define SersicTruncatedScale ChroSersicTruncatedScale
 #define SersicHLR ChroSersicHLR
-#define hankel_inf chro_hankel_inf
-#define hankel_trunc chro_hankel_trunc
 #define HankelIntegrator ChroHankelIntegrator
 #define AdaptiveHankelIntegrator ChroAdaptiveHankelIntegrator
 #include "Hankel.inc"
@@ -36,9 +34,19 @@ class Integrals {
     std::array<Sample, 32> samples;
     unsigned next = 0, count = 0;
 
+    template <class Radial>
+    static double integrate(const Radial& radial, double k, double rel, double abs) {
+        // These samples always have k = exp(logk) > 0 and Bessel order zero.
+        // The adaptive integrator grows its own node and weight buffers.
+        static thread_local galsim::math::AdaptiveHankelIntegrator integral(0.);
+        return integral.integrate(radial, k, rel, abs);
+    }
+
 public:
     template <class Radial>
     double take(double logk, double step, const Radial& radial, double rel, double abs) {
+        // A single-threaded index helper needs neither dispatch nor lookahead.
+        if (table_threads == 1) return integrate(radial, fmath::expd(logk), rel, abs);
         if (next == count) {
             count = next = 0;
             // Match the reference's repeated additions, including rounding.
@@ -55,7 +63,7 @@ public:
                     if (i >= count) break;
                     auto& s = samples[count - 1 - i];
                     try {
-                        s.value = galsim::math::hankel_inf(radial, s.k, 0., rel, abs);
+                        s.value = integrate(radial, s.k, rel, abs);
                     } catch (...) {
                         // The serial loop may stop before needing this sample.
                         s.error = std::current_exception();
@@ -72,6 +80,46 @@ public:
 };
 }
 
+#include "Table.h"
+namespace galsim {
+// The log-frequency nodes are equally spaced to the same tolerance as
+// GalSim's ArgVec. Keep the original divisions, ceil and endpoint clamps.
+class ChroSpline {
+    std::vector<double> _args, _vals, _y2;
+    int _n = 0;
+    double step = 0.;
+    #include "spline.inc"
+public:
+    explicit ChroSpline(Table::interpolant method) {
+        if (method != Table::spline) throw std::invalid_argument("Expected spline");
+    }
+
+    void addEntry(double x, double y) {
+        _args.push_back(x);
+        _vals.push_back(y);
+    }
+
+    double argMax() const { return _args.back(); }
+    bool finalized() const { return _n != 0; }
+
+    void finalize() {
+        _n = static_cast<int>(_args.size());
+        if (_n < 2) throw std::runtime_error("Insufficient spline nodes");
+        step = (_args.back() - _args.front()) / (_n - 1);
+        for (int i = 1; i < _n; ++i)
+            if (!(std::abs((_args[i] - _args.front()) / step - i) <= 0.01))
+                throw std::runtime_error("Irregular spline nodes");
+        setupSpline();
+    }
+
+    double operator()(double x) const {
+        if (!(x >= _args.front() && x <= _args.back())) return 0.;
+        const int i = static_cast<int>(std::ceil((x - _args.front()) / step));
+        return _interp(x, std::max(1, std::min(i, _n - 1)));
+    }
+};
+}
+
 #include "SBSersic.inc"
 
 PYBIND11_MODULE(_sersic_tables, module) {
@@ -79,7 +127,8 @@ PYBIND11_MODULE(_sersic_tables, module) {
     // our independent table alive without changing GalSim's Python classes.
     module.def("profile", [](double n, double scale, double flux,
                              const galsim::GSParams& params, unsigned threads) {
-        if (threads < 2 || threads > 32 || !(n >= 3.5 && n <= 6.2))
+        if (threads < 1 || threads > 32 || !(n >= 3.5 && n <= 6.2) ||
+            !(params.table_spacing > 0.) || !(params.kvalue_accuracy > 0.))
             throw std::invalid_argument("Unsupported Sersic table request");
         // An exception in upstream buildFT may leave a partial cache entry.
         // Never hand that entry to another scene in the same interpreter.
