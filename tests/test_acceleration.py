@@ -335,7 +335,7 @@ def test_local_phase_probe_mismatch_falls_back(monkeypatch):
         np.testing.assert_array_equal(scene.residual(values), reference.residual(values))
 
 
-def test_local_inverse_workspace_reuse_resize_and_clear():
+def test_local_fft_workspace_reuse_resize_and_clear():
     from chromorph.spatial import Sersic
 
     with scene_for('cache') as scene:
@@ -357,12 +357,25 @@ def test_local_inverse_workspace_reuse_resize_and_clear():
         first = draw((23, 24))
         saved = first.copy()
         size, _, real = renderer._inverse_workspace[0]
-        real.array.fill(np.nan)
+        _, grid = renderer._fourier_workspace[0]
+        _, x, y = grid._chromorph_axes
+        for buffer in (real, grid, x, y):
+            buffer.array.fill(np.nan)
         m['x'] += .25
         draw((24, 23))
         assert renderer._inverse_workspace[0][2] is real
+        assert renderer._fourier_workspace[0][1] is grid
+        assert grid._chromorph_axes[1] is x and grid._chromorph_axes[2] is y
         np.testing.assert_array_equal(first, saved)
+
+        # A broader source needs fewer frequencies at the same FFT size.
+        m['re'] = 3.
+        draw((24, 23))
+        new_size, narrow = renderer._fourier_workspace[0]
+        assert new_size == size and narrow.xmax < grid.xmax
         draw((size + 1, 27))
+        assert renderer._fourier_workspace[0][0] > size
         assert renderer._inverse_workspace[0][0] > size
         scene.clear_caches()
         assert not renderer._inverse_workspace
+        assert not renderer._fourier_workspace

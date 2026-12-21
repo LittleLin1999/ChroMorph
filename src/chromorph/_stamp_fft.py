@@ -113,10 +113,18 @@ class _Plan:
 
 def _shift(phase, image, offset):
     # Generate both axes with GalSim itself to preserve phase conventions.
+    # Keep the two short axis buffers with their private Fourier grid.
+    # Always reset them before applying the current translation.
     b = image.bounds
-    x = galsim.ImageCD(bounds=galsim.BoundsI(b.xmin, b.xmax, 0, 0), init_value=1.)
-    y = galsim.ImageCD(bounds=galsim.BoundsI(0, 0, b.ymin, b.ymax), init_value=1.)
+    axes = getattr(image, '_chromorph_axes', None)
+    if axes is None or axes[0] != b:
+        x = galsim.ImageCD(bounds=galsim.BoundsI(b.xmin, b.xmax, 0, 0))
+        y = galsim.ImageCD(bounds=galsim.BoundsI(0, 0, b.ymin, b.ymax))
+        image._chromorph_axes = b, x, y
+    else:
+        _, x, y = axes
     for axis in (x, y):
+        axis.array.fill(1.)
         galsim._galsim.ApplyKImagePhases(axis._image, image.scale, 0, offset.x, offset.y, 1.)
     phase.apply(image.array.view(float), x.array.view(float), y.array.view(float))
 

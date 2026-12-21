@@ -4,6 +4,7 @@ GalSim chooses the grid, centroid phases and Nyquist wrapping. Compatible
 workers use its FFTW backend for the requested cutout. The working set and
 process pool are local to the prepared scene.
 """
+import math
 import multiprocessing as mp
 import os
 import sys
@@ -95,6 +96,7 @@ class CachedRenderer(GalSimRenderer):
         self.retain_product = True
         self.stamp_fft = None
         self._phase = None
+        self._fourier_workspace = deque(maxlen=1)
         self._inverse_workspace = deque(maxlen=1)
         self.tables = ParallelTables(table_threads)
         self._profiles = ExactLRU(64 * 1024, max_entries=32)
@@ -123,7 +125,26 @@ class CachedRenderer(GalSimRenderer):
         from ._stamp_fft import _shift
         # The local renderer keeps GalSim's FFT planning and Nyquist wrapping.
         # Only the translation is separated from the unshifted convolution.
-        kimage, size = profile.drawFFT_makeKImage(image)
+        # Unit scale, centred ImageD. GalSim 2.8.5 rounds the stamp and
+        # profile together, then extends the grid for aliased frequencies.
+        size = image.good_fft_size(max(profile.getGoodImageSize(1.), *image.array.shape))
+        size = max(size, profile.gsparams.minimum_fft_size)
+        half_grid = max(size // 2, math.ceil(profile.maxk / (2. * math.pi / size)))
+        if (size % 2 or half_grid > 512 or 2 * half_grid > profile.gsparams.maximum_fft_size):
+            kimage, size = profile.drawFFT_makeKImage(image)
+            reusable = False
+        else:
+            try:
+                previous, kimage = self._fourier_workspace.pop()
+            except IndexError:
+                previous = kimage = None
+            if previous == size and kimage.xmax == half_grid:
+                kimage.setZero()
+                reusable = True
+            else:
+                kimage, actual = profile.drawFFT_makeKImage(image)
+                reusable = actual == size and kimage.xmax == half_grid
+                size = actual
         obj._drawKImage(kimage)
         _shift(self._phase, kimage, pos)
         # GalSim 2.8.5 drawFFT_finish, with one reusable padded real buffer.
@@ -151,6 +172,8 @@ class CachedRenderer(GalSimRenderer):
         height, width = image.array.shape
         image.array[:] = real.array[y:y + height, x:x + width]
         self._inverse_workspace.append(workspace)
+        if reusable:
+            self._fourier_workspace.append((size, kimage))
 
     def _draw(self, obj, observation, offset=(0., 0.)):
         if self.tables.threads and type(obj) is _CachedConvolution and not obj.table_checked:
@@ -450,6 +473,7 @@ class _BandEvaluator(PreparedEvaluator):
         self._stop_index_workers()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:
+            self.renderer._fourier_workspace.clear()
             self.renderer._inverse_workspace.clear()
             self.renderer._profiles.clear()
             self.renderer.kernels.clear()
