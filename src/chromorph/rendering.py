@@ -122,6 +122,19 @@ class GalSimRenderer:
         started=time.perf_counter();self.metrics['draw_attempts']+=1
         try:
             # The empirical PSF already contains the detector response.
+            if observation.psf.pixel_integrated and self.gs.__version__ == '2.8.5':
+                # Specialize drawImage(method='no_pixel') for a unit-scale stamp.
+                # Center integer coordinates at zero before GalSim adjusts the
+                # true center of an even axis by half a pixel.
+                obj._prepareDraw()
+                image = self.gs.ImageD(nx, ny, xmin=-(nx//2), ymin=-(ny//2), scale=1.)
+                pos = obj._adjust_offset(image.bounds, self.gs.PositionD(*offset), None, True)
+                profile = image.wcs.profileToImage(obj, offset=pos)
+                if profile.is_analytic_x:
+                    profile.drawReal(image)
+                else:
+                    profile.drawFFT(image)
+                return image.array
             image=obj.drawImage(nx=nx,ny=ny,scale=1.,
                 offset=self.gs.PositionD(float(offset[0]),float(offset[1])),
                 method='no_pixel' if observation.psf.pixel_integrated else 'auto',

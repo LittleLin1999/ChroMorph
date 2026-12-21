@@ -123,3 +123,37 @@ def test_off_field_profiles_fall_back_without_losing_wings():
         actual=scene.renderer.render_total(scene.components,m,a,o)
         np.testing.assert_array_equal(actual.image,reference)
         assert scene.renderer.metrics['aggregate_fallbacks']==1
+
+
+@pytest.mark.parametrize('shape', [(23, 25), (24, 25), (23, 26), (24, 26)])
+@pytest.mark.parametrize('integrated', [False, True])
+def test_unit_scale_draw_matches_galsim(shape, integrated):
+    renderer = GalSimRenderer()
+    obs = observations(('blue',))[0]
+    obs.data = np.zeros(shape)
+    obs.psf.pixel_integrated = integrated
+    obs.matrix = np.array([[.91, .08], [-.11, 1.03]])
+    m = dict(n=1.75, re=2.2, q=.7, pa=31.)
+    for obj in (renderer._psf(obs), renderer._convolved(m, obs)):
+        for offset in ((0., 0.), (.175, -.42), (-4.25, 2.75)):
+            expected = obj.drawImage(nx=shape[1], ny=shape[0], scale=1.,
+                offset=renderer.gs.PositionD(*offset), dtype=np.float64,
+                method='no_pixel' if integrated else 'auto', use_true_center=True)
+            np.testing.assert_array_equal(renderer._draw(obj, obs, offset), expected.array)
+
+
+def test_unverified_galsim_uses_public_draw(monkeypatch):
+    renderer = GalSimRenderer()
+    obs = observations(('blue',))[0]
+    obj = renderer._psf(obs)
+    original = obj.drawImage
+    calls = []
+
+    def draw(**kwargs):
+        calls.append(kwargs['method'])
+        return original(**kwargs)
+
+    monkeypatch.setattr(renderer.gs, '__version__', 'untested')
+    monkeypatch.setattr(obj, 'drawImage', draw)
+    renderer._draw(obj, obs)
+    assert calls == ['no_pixel']
