@@ -75,17 +75,29 @@ class _Plan:
             raise RuntimeError('FFTW row plan unavailable')
         weakref.finalize(self, fftw.destroy, self.rows)
         # GalSim centers both axes and applies normalization before the FFT.
-        self.scale = np.full(n + 2, 1. / (n * n))
-        self.scale[2::4] *= -1
-        self.scale[3::4] *= -1
+        # Visit adjacent rows together instead of streaming over the whole
+        # workspace twice with a stride of two rows. Preserve wrap padding.
+        scale = np.full(n + 2, 1. / (n * n))
+        scale[2::4] *= -1
+        scale[3::4] *= -1
+        self.scale = np.stack((scale, -scale))
+        self.pairs = self.buffer.reshape(n // 2, 2, n + 2)
+        if not np.shares_memory(self.pairs, self.buffer):
+            raise RuntimeError('Expected an in-place FFT workspace')
 
     def inverse(self, width):
         n, height = self.key
-        self.buffer[::2] *= self.scale
-        self.buffer[1::2] *= -self.scale
         if self.executor is None:
+            self.pairs *= self.scale
             self.fftw.execute(self.columns[0])
         else:
+            # Both halves must be normalized before either column transform.
+            lower = self.pairs[n // 4:]
+            other = self.executor.submit(np.multiply, lower, self.scale, lower)
+            try:
+                self.pairs[:n // 4] *= self.scale
+            finally:
+                other.result()
             other = self.executor.submit(self.fftw.execute, self.columns[1])
             try:
                 self.fftw.execute(self.columns[0])

@@ -109,3 +109,37 @@ def test_fft_layout_change_invalidates_storage(renderers):
         assert fast.stamp_fft.peak_bytes == plan.kimage.array.nbytes
     else:
         assert fast.stamp_fft.disabled
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_normalization_matches_strided_passes_with_wrap_padding(parallel):
+    fft = stamp.worker_fft(parallel)
+    if fft is None:
+        pytest.skip('Native phase or compatible GalSim FFTW unavailable')
+    n, height, width = 1024, 31, 24
+    # Allow extra rows and columns beyond both Nyquist edges.
+    image = galsim.ImageCD(n//2 + 8, n + 15, xmin=0, ymin=-n//2 - 7, init_value=3.+4.j)
+    try:
+        plan = stamp._Plan(fft.fftw, n, height, image, fft.executor)
+        assert np.shares_memory(plan.pairs, image.array)
+        values = np.random.default_rng(27).normal(size=plan.buffer.shape)
+        plan.buffer[:] = values
+        # Reference order before the paired-row optimization.
+        scale = np.full(n + 2, 1. / (n * n))
+        scale[2::4] *= -1
+        scale[3::4] *= -1
+        plan.buffer[::2] *= scale
+        plan.buffer[1::2] *= -scale
+        for column in plan.columns:
+            fft.fftw.execute(column)
+        fft.fftw.execute(plan.rows)
+        expected = plan.buffer.copy()
+        plan.buffer[:] = values
+        plan.inverse(width)
+        np.testing.assert_array_equal(plan.buffer, expected)
+        assert np.all(image.array[:, n//2 + 1:] == 3.+4.j)
+        assert np.all(image.array[:7] == 3.+4.j)
+        assert np.all(image.array[-8:] == 3.+4.j)
+    finally:
+        if fft.executor is not None:
+            fft.executor.shutdown()
