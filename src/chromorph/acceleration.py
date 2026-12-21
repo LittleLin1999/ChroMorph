@@ -8,10 +8,12 @@ import multiprocessing as mp
 import os
 import sys
 import time
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from types import SimpleNamespace
 
 import galsim
+from galsim.errors import convert_cpp_errors
 
 from chromorph.cache import ExactLRU
 from chromorph.execution import PreparedEvaluator
@@ -93,6 +95,7 @@ class CachedRenderer(GalSimRenderer):
         self.retain_product = True
         self.stamp_fft = None
         self._phase = None
+        self._inverse_workspace = deque(maxlen=1)
         self.tables = ParallelTables(table_threads)
         self._profiles = ExactLRU(64 * 1024, max_entries=32)
 
@@ -123,7 +126,31 @@ class CachedRenderer(GalSimRenderer):
         kimage, size = profile.drawFFT_makeKImage(image)
         obj._drawKImage(kimage)
         _shift(self._phase, kimage, pos)
-        profile.drawFFT_finish(image, kimage, size, False)
+        # GalSim 2.8.5 drawFFT_finish, with one reusable padded real buffer.
+        # Keep large grids on the stock path and never return a scratch view.
+        if size > 1024 or size % 2:
+            profile.drawFFT_finish(image, kimage, size, False)
+            return
+        # Lease the buffer exclusively while native code may release the GIL.
+        try:
+            workspace = self._inverse_workspace.pop()
+        except IndexError:
+            workspace = None
+        half = size // 2
+        if workspace is None or workspace[0] != size:
+            bounds = galsim.BoundsI(0, half, -half, half - 1)
+            real = galsim.ImageD(galsim.BoundsI(-half, half + 1, -half, half - 1))
+            workspace = size, bounds, real
+        else:
+            _, bounds, real = workspace
+        wrapped = kimage._wrap(bounds, True, False)
+        with convert_cpp_errors():
+            galsim._galsim.irfft(wrapped._image, real._image, True, True)
+        # The renderer always uses zero-centred integer stamp bounds.
+        y, x = image.ymin + half, image.xmin + half
+        height, width = image.array.shape
+        image.array[:] = real.array[y:y + height, x:x + width]
+        self._inverse_workspace.append(workspace)
 
     def _draw(self, obj, observation, offset=(0., 0.)):
         if self.tables.threads and type(obj) is _CachedConvolution and not obj.table_checked:
@@ -423,6 +450,7 @@ class _BandEvaluator(PreparedEvaluator):
         self._stop_index_workers()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:
+            self.renderer._inverse_workspace.clear()
             self.renderer._profiles.clear()
             self.renderer.kernels.clear()
             self.renderer.products.clear()

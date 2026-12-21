@@ -333,3 +333,36 @@ def test_local_phase_probe_mismatch_falls_back(monkeypatch):
         values = scene.registry.unpack()
         values['s.morphology.x'] += .37
         np.testing.assert_array_equal(scene.residual(values), reference.residual(values))
+
+
+def test_local_inverse_workspace_reuse_resize_and_clear():
+    from chromorph.spatial import Sersic
+
+    with scene_for('cache') as scene:
+        renderer = scene.renderer
+        if renderer._phase is None:
+            pytest.skip('Compatible native phases unavailable')
+        obs = scene.observations[0]
+        component = Sersic('galaxy', None)
+        direct = GalSimRenderer()
+        m = dict(n=.5, re=1.5, q=.8, pa=12., x=11.25, y=12.125)
+
+        def draw(shape):
+            obs.data = np.zeros(shape)
+            args = component, m, obs
+            result = renderer.render(*args)
+            np.testing.assert_array_equal(result, direct.render(*args))
+            return result
+
+        first = draw((23, 24))
+        saved = first.copy()
+        size, _, real = renderer._inverse_workspace[0]
+        real.array.fill(np.nan)
+        m['x'] += .25
+        draw((24, 23))
+        assert renderer._inverse_workspace[0][2] is real
+        np.testing.assert_array_equal(first, saved)
+        draw((size + 1, 27))
+        assert renderer._inverse_workspace[0][0] > size
+        scene.clear_caches()
+        assert not renderer._inverse_workspace
