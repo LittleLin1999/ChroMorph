@@ -8,6 +8,7 @@ import math
 import multiprocessing as mp
 import os
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
@@ -96,6 +97,8 @@ class CachedRenderer(GalSimRenderer):
         self.retain_product = True
         self.stamp_fft = None
         self._phase = None
+        self._local_plans = ExactLRU(12 * 1024**2, max_entries=4)
+        self._local_disabled = False
         self._fourier_workspace = deque(maxlen=1)
         self._inverse_workspace = deque(maxlen=1)
         self.tables = ParallelTables(table_threads)
@@ -122,7 +125,7 @@ class CachedRenderer(GalSimRenderer):
     def _draw_fft(self, obj, profile, image, pos):
         if self._phase is None or type(obj) is not _CachedConvolution or not (pos.x or pos.y):
             return super()._draw_fft(obj, profile, image, pos)
-        from ._stamp_fft import _shift
+        from ._stamp_fft import _shift, _LOCAL_SIZES
         # The local renderer keeps GalSim's FFT planning and Nyquist wrapping.
         # Only the translation is separated from the unshifted convolution.
         # Unit scale, centred ImageD. GalSim 2.8.5 rounds the stamp and
@@ -152,6 +155,20 @@ class CachedRenderer(GalSimRenderer):
         if size > 1024 or size % 2:
             profile.drawFFT_finish(image, kimage, size, False)
             return
+        height, width = image.array.shape
+        key = size, height
+        eligible = (size in _LOCAL_SIZES and height <= size // 2 and not self._local_disabled
+                    and threading.current_thread() is threading.main_thread())
+        plan = self._local_plans.get(key) if eligible else None
+        if plan is not None:
+            wrapped = kimage._wrap(plan.bounds, True, False)
+            image.array[:] = plan.inverse(width, wrapped.array)
+        else:
+            self._full_inverse(kimage, image, size, eligible)
+        if reusable:
+            self._fourier_workspace.append((size, kimage))
+
+    def _full_inverse(self, kimage, image, size, check_plan):
         # Lease the buffer exclusively while native code may release the GIL.
         try:
             workspace = self._inverse_workspace.pop()
@@ -172,8 +189,26 @@ class CachedRenderer(GalSimRenderer):
         height, width = image.array.shape
         image.array[:] = real.array[y:y + height, x:x + width]
         self._inverse_workspace.append(workspace)
-        if reusable:
-            self._fourier_workspace.append((size, kimage))
+        if check_plan:
+            self._check_local_plan((size, height), wrapped, image)
+
+    def _check_local_plan(self, key, wrapped, image):
+        # Check each layout against the first real draw before reusing it.
+        # A different FFTW rounding order disables the shortcut.
+        from ._stamp_fft import _Plan, _FFTW
+        size, height = key
+        try:
+            grid = galsim.ImageCD(bounds=wrapped.bounds)
+            plan = _Plan(_FFTW(), size, height, grid, None)
+            probe = plan.inverse(image.array.shape[1], wrapped.array)
+            if probe.tobytes() == image.array.tobytes():
+                plan.nbytes = grid.array.nbytes + plan.scale.nbytes
+                self._local_plans[key] = plan
+                return
+        except (AttributeError, OSError, RuntimeError, ValueError, MemoryError):
+            pass
+        self._local_disabled = True
+        self._local_plans.clear()
 
     def _draw(self, obj, observation, offset=(0., 0.)):
         if self.tables.threads and type(obj) is _CachedConvolution and not obj.table_checked:
@@ -473,6 +508,7 @@ class _BandEvaluator(PreparedEvaluator):
         self._stop_index_workers()
         self._sizes.clear()
         if type(self.renderer) is CachedRenderer:
+            self.renderer._local_plans.clear()
             self.renderer._fourier_workspace.clear()
             self.renderer._inverse_workspace.clear()
             self.renderer._profiles.clear()

@@ -1,4 +1,4 @@
-"""Exact central cutouts for GalSim 2.8.5 in band workers.
+"""Exact central cutouts for GalSim 2.8.5 in local and worker renderers.
 
 Use GalSim's linked double-precision FFTW. All frequencies participate in
 the column transforms. The second (real) transforms are independent by row,
@@ -32,10 +32,13 @@ class _FFTW:
             func.restype = None
 
 
+_LOCAL_SIZES = (192, 256, 384, 512, 768, 1024)
+
+
 class _Plan:
     """Transform a wrapped subimage in place, preserving its padded row stride."""
     def __init__(self, fftw, n, height, kimage, executor):
-        if n not in (1024, 1536, 2048, 3072) or not 0 < height <= n // 4:
+        if n not in _LOCAL_SIZES + (1536, 2048, 3072) or not 0 < height <= n // 2:
             raise ValueError('Unsupported stamp layout')
         self.fftw = fftw
         self.key = n, height
@@ -85,10 +88,16 @@ class _Plan:
         if not np.shares_memory(self.pairs, self.buffer):
             raise RuntimeError('Expected an in-place FFT workspace')
 
-    def inverse(self, width):
+    def inverse(self, width, source=None):
         n, height = self.key
         if self.executor is None:
-            self.pairs *= self.scale
+            if source is None:
+                self.pairs *= self.scale
+            else:
+                # Local plans own contiguous storage, independent of the
+                # potentially wider grid used for Nyquist wrapping.
+                np.multiply(source.view(np.float64).reshape(self.pairs.shape),
+                            self.scale, out=self.pairs)
             self.fftw.execute(self.columns[0])
         else:
             # Both halves must be normalized before either column transform.

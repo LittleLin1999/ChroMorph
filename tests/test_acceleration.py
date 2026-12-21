@@ -379,3 +379,57 @@ def test_local_fft_workspace_reuse_resize_and_clear():
         scene.clear_caches()
         assert not renderer._inverse_workspace
         assert not renderer._fourier_workspace
+
+
+@pytest.mark.parametrize('size', [192, 256, 384, 512, 768, 1024])
+def test_local_cutout_plan_matches_full_grid(size):
+    from chromorph.spatial import Sersic
+
+    with scene_for('cache') as scene:
+        fast, direct = scene.renderer, GalSimRenderer()
+        if fast._phase is None:
+            pytest.skip('Compatible native phases unavailable')
+        for renderer in fast, direct:
+            renderer.gsparams = renderer.gsparams.withParams(minimum_fft_size=size)
+        component = Sersic('galaxy', None)
+        obs = scene.observations[0]
+        m = dict(n=.5, re=1.5, q=.8, pa=12., x=11.25, y=12.125)
+
+        def draw(height, width, radius):
+            obs.data = np.zeros((height, width))
+            m['re'] = radius
+            m['x'] += .25
+            args = component, m, obs
+            assert fast.render(*args).tobytes() == direct.render(*args).tobytes()
+
+        draw(23, 24, 1.5)
+        if fast._local_disabled:
+            pytest.skip('Compatible FFTW plan unavailable')
+        plan = fast._local_plans[size, 23]
+        plan.buffer.fill(np.nan)
+        draw(23, 25, 3.)
+        assert fast._local_plans[size, 23] is plan
+        draw(24, 23, 1.5)
+        draw(24, 24, 1.6)
+        assert fast._local_plans.nbytes <= fast._local_plans.max_bytes
+        scene.clear_caches()
+        assert not fast._local_plans
+
+
+def test_local_cutout_mismatch_preserves_reference(monkeypatch):
+    from chromorph import _stamp_fft
+    from chromorph.spatial import Sersic
+
+    with scene_for('cache') as scene:
+        fast, direct = scene.renderer, GalSimRenderer()
+        if fast._phase is None:
+            pytest.skip('Compatible native phases unavailable')
+        monkeypatch.setattr(_stamp_fft._Plan, 'inverse',
+                            lambda plan, width, source: np.full((plan.key[1], width), np.nan))
+        obs = scene.observations[0]
+        obs.data = np.zeros((41, 166))
+        m = dict(n=.5, re=1.5, q=.8, pa=12., x=83.25, y=20.125)
+        for shift in ((0., 0.), (.12, -.4)):
+            args = Sersic('galaxy', None), m, obs, shift
+            np.testing.assert_array_equal(fast.render(*args), direct.render(*args))
+            assert fast._local_disabled and not fast._local_plans
