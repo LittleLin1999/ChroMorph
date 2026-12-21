@@ -46,13 +46,21 @@ class LinearProjection:
         self.metrics = dict(solves=0, seconds=0.)
         self.last_diagnostics = {}
 
-    def solve(self, values):
+    def solve_residual(self, values):
+        """Share templates within a single solve, even with a zero cache budget."""
+        # Projected fluxes, masses and sky levels never change morphology
+        # or registration. Keep no extra references beyond this evaluation.
+        basis = {} if self.amplitudes else None
+        fitted = self.solve(values, _basis_out=basis)
+        return fitted, self.scene.prepare().residual(fitted, basis=basis)
+
+    def solve(self, values, *, _basis_out=None):
         if not self.amplitudes:
             return dict(values)
         started=time.perf_counter()
         scene = self.scene
         engine = scene.compressed
-        statistics = engine.statistics(values)
+        statistics = engine.statistics(values, _basis_out=_basis_out)
         coefficients = engine.coefficients(values)
         components = {c.name: i for i, c in enumerate(scene.components)}
         matrices, targets = [], []

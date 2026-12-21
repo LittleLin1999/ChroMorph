@@ -130,6 +130,18 @@ class PreparedEvaluator:
                 tuple(sorted(morphology.items())), shift, tuple(observation.matrix.ravel()),
                 tuple(observation.offset), observation.data.shape, psf.cache_token())
 
+    def _basis_for_keys(self, observation, values, spatial):
+        """Use keys just computed for this observation's Gaussian statistics."""
+        basis = {}
+        for component, token in zip(self.components, spatial):
+            key = (observation.name, token)
+            # Let the renderer handle misses, including batched band draws.
+            if key in self._basis_cache:
+                basis[component.name] = self._basis_cache[key]
+            else:
+                basis[component.name] = self.unit_template(component, observation, values)
+        return basis
+
     def basis_observation(self, observation, values):
         return {c.name:self.unit_template(c,observation,values) for c in self.components}
 

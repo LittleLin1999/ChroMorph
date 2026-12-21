@@ -93,7 +93,8 @@ class CompressedGaussianLikelihood:
             if self._statistics.get((o.name,fixed.token,spatial)) is None:return False
         return True
 
-    def statistics(self, values):
+    def statistics(self, values, *, _basis_out=None):
+        """Optionally collect the same templates for an imminent pixel residual."""
         scene = self.scene
         scene._ensure_renderer()
         output = {}
@@ -105,6 +106,11 @@ class CompressedGaussianLikelihood:
             stats = self._statistics.get(key)
             if stats is None:
                 start = time.perf_counter()
+            if stats is None or _basis_out is not None:
+                basis = scene._basis_for_keys(observation, values, spatial)
+                if _basis_out is not None:
+                    _basis_out[observation.name] = basis
+            if stats is None:
                 state = self._states.get(observation.name)
                 changed = ([] if state is None or state.data_key != data_key or len(state.spatial_keys)!=len(spatial)
                            else [j for j, (a,b) in enumerate(zip(state.spatial_keys,spatial)) if a!=b])
@@ -112,7 +118,6 @@ class CompressedGaussianLikelihood:
                               and len(state.spatial_keys)==len(spatial) and changed
                               and len(changed)<=max(1,len(spatial)//2)
                               and state.statistics.R.shape[0]==state.statistics.R.shape[1])
-                basis = scene.basis_observation(observation, values)
                 if can_update:
                     design = state.design.copy();q = state.q; r = state.statistics.R
                     gram = state.statistics.G.copy();rhs = state.statistics.h.copy()

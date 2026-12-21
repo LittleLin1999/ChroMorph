@@ -56,10 +56,13 @@ class ProfiledObjective:
         else:
             if self.max_wall_seconds is not None and time.perf_counter()-self.started>self.max_wall_seconds:
                 raise FitBudgetExceeded('Explicit optimization wall-time budget exhausted')
-            values=self.projection.solve(self.registry.unpack(vector,self.names))
+            values=self.registry.unpack(vector,self.names)
             if self.likelihood=='pixel' or residual:
-                r=self.evaluator.residual(values);cost=float(r@r)
-            else:r=None;cost=self.scene.compressed.chi2(values,include_priors=True)
+                values,r=self.projection.solve_residual(values)
+                cost=float(r@r)
+            else:
+                values=self.projection.solve(values)
+                r=None;cost=self.scene.compressed.chi2(values,include_priors=True)
             state=ProfiledState(vector.copy(),self._token(),values,cost,r)
             self._state=state;self.metrics['evaluations']+=1
             if self.best is None or state.cost<self.best.cost:self.best=state

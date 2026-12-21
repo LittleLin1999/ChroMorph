@@ -115,3 +115,67 @@ def test_parallel_profiled_stellar_masses_match_serial_without_nested_fsps(rende
             assert parallel.workers.metrics['tasks']==len(vector)
             assert parallel.workers.metrics['linear_solves']==len(vector)
         finally:parallel.close();serial.close()
+
+
+@pytest.mark.parametrize("bands,cache_bytes", [(1, 0), (3, 17*17*8), (5, 256*1024**2)])
+def test_projection_and_residual_share_one_basis(renderer, bands, cache_bytes):
+    names = tuple(f"b{i}" for i in range(bands))
+    with Scene(observations(names, size=17), renderer=renderer,
+               cache_bytes=cache_bytes, fit_background=True) as scene:
+        scene.add_component(clump("a", moving=True))
+        scene.add_component(clump("b", x=11., moving=True))
+        scene.tie("a.morphology.y", "b.morphology.y")
+        for i, obs in enumerate(scene.observations):
+            obs.data[8, 7] = 1. + i
+        obj = ProfiledObjective(scene)
+        try:
+            x = scene.registry.initial(obj.names)
+            fitted = obj.evaluate(x, residual=True)
+            assert scene.metrics["render_calls"] == 2 * bands
+            np.testing.assert_array_equal(fitted.residual, scene.residual(fitted.values))
+            # A statistics hit need not imply resident image templates.
+            scene.prepare()._basis_cache.clear()
+            before = scene.metrics["render_calls"]
+            builds = scene.compressed.metrics["statistics_builds"]
+            values, residual = obj.projection.solve_residual(scene.registry.unpack(x, obj.names))
+            assert scene.compressed.metrics["statistics_builds"] == builds
+            assert scene.metrics["render_calls"] - before == 2 * bands
+            np.testing.assert_array_equal(residual, fitted.residual)
+            assert values == fitted.values
+        finally:
+            obj.close()
+
+
+def test_profiled_jacobian_no_persistent_templates(renderer):
+    with Scene(observations(size=17), renderer=renderer, cache_bytes=0) as scene:
+        scene.add_component(clump("one", moving=True))
+        obj = ProfiledObjective(scene)
+        try:
+            x = scene.registry.initial(obj.names)
+            obj.jacobian(x)
+            assert scene.metrics["render_calls"] == len(scene.observations) * (1 + len(x))
+            assert not scene.prepare()._basis_cache
+        finally:
+            obj.close()
+
+
+def test_profiled_stellar_and_point_source_share_images_without_cache(renderer):
+    from test_linear_projection import AnalyticStellarSED
+
+    with Scene(observations(('g', 'r', 'i'), size=19), renderer=renderer,
+               cache_bytes=0, fit_background=True) as scene:
+        scene.add_component(clump('stars', x=6., moving=True, sed=AnalyticStellarSED()))
+        scene.add_component(PointSource('nucleus', FreeBandSED(), parameters={
+            'x': Parameter(11., vary=False), 'y': Parameter(11., vary=False)}))
+        values = scene.registry.unpack()
+        for obs in scene.observations:
+            obs.data[8, 8] = 1.
+        obj = ProfiledObjective(scene)
+        try:
+            fitted, residual = obj.projection.solve_residual(values)
+            assert scene.metrics['render_calls'] == 6
+            expected = obj.projection.solve(values)
+            assert fitted == expected
+            np.testing.assert_array_equal(residual, scene.residual(expected))
+        finally:
+            obj.close()

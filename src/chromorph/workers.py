@@ -32,8 +32,7 @@ def _evaluate(task):
     for c in _MODEL.components:
         if isinstance(c.sed,PrecomputedSED):c.sed.answer=answers[c.name]
     evaluator=_MODEL.prepare();before=evaluator.metrics['render_calls'];started=time.process_time()
-    values=_PROJECTION.solve(_MODEL.registry.unpack(vector,_NAMES))
-    residual=evaluator.residual(values)
+    _,residual=_PROJECTION.solve_residual(_MODEL.registry.unpack(vector,_NAMES))
     return residual,dict(render_calls=evaluator.metrics['render_calls']-before,
         cpu_seconds=time.process_time()-started,linear_solves=1 if _PROJECTION.names else 0)
 
