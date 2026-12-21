@@ -169,3 +169,41 @@ def test_fit_cli_no_plots(monkeypatch, tmp_path):
     cli.main(args)
     cli.main(args + ['--no-plots'])
     assert choices == [None, False]
+
+
+def test_image_reuse_checks_planes_metadata_and_file(tmp_path, renderer, monkeypatch):
+    from copy import copy
+
+    with Scene(observations(), renderer=renderer) as scene:
+        scene.add_component(clump('one'))
+        fit = scene.fit(multistart=1, estimate_uncertainty=False)
+        obs = scene.observations[0]
+        obs.header = fits.Header({'OBJECT': 'before'})
+        path = tmp_path/'images.fits'
+        writes = []
+        original = fits.HDUList.writeto
+
+        def record(self, target, *args, **kwargs):
+            if target == path:
+                writes.append(target)
+            return original(self, target, *args, **kwargs)
+
+        monkeypatch.setattr(fits.HDUList, 'writeto', record)
+        copy(fit).write(tmp_path, plots=False)
+        fit.estimate_uncertainty()
+        copy(fit).write(tmp_path, plots=False)
+        assert len(writes) == 1
+        np.testing.assert_array_equal(fits.getdata(tmp_path/'uncertainty.fits', 1), fit.covariance)
+        obs.header['OBJECT'] = 'after'
+        fit.write(tmp_path, plots=False)
+        assert fits.getheader(path, 1)['OBJECT'] == 'after'
+        obs.data = obs.data + 1.
+        fit.write(tmp_path, plots=False)
+        np.testing.assert_array_equal(fits.getdata(path, 1), obs.data)
+        path.write_bytes(bytes(path.stat().st_size))
+        fit.write(tmp_path, plots=False)
+        with fits.open(path) as hdus:
+            assert all(hdu.verify_checksum() == 1 for hdu in hdus)
+        path.unlink()
+        fit.write(tmp_path, plots=False)
+        assert path.exists() and len(writes) == 5

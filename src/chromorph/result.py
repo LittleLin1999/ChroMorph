@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
+import hashlib
 import html
 import importlib.metadata
 import json
@@ -24,10 +25,23 @@ def _diagnostic_files(directory):
         return None
 
 
+def _file_digest(path):
+    """Stream the checksum so a repeated write needs no full-file copy."""
+    try:
+        digest = hashlib.sha256()
+        with path.open('rb') as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b''):
+                digest.update(block)
+        return digest.digest()
+    except OSError:
+        return None
+
+
 class FitResult:
     def __init__(self, scene, values, runs, projected):
         # Keep one entry shared with shallow plotting views of this fit.
         self._diagnostic_cache = {}
+        self._image_cache = {}
         self.scene = scene
         self.values = dict(values)
         self.runs = runs
@@ -169,7 +183,7 @@ class FitResult:
         Table(rows=[dict(parameter=n, value=self.values[n], error=self.uncertainty.get(scene.registry.resolve(n)))
                     for n in scene.registry.parameters]).write(directory/'parameters.ecsv', format='ascii.ecsv', overwrite=True)
         photometry = []
-        hdus = [fits.PrimaryHDU()]
+        products = []
         for o in scene.observations:
             planes = dict(DATA=o.data, MODEL=self.models[o.name], RESID=o.data-self.models[o.name],
                           RESIDSIG=(o.data-self.models[o.name])/o.sigma,
@@ -185,15 +199,8 @@ class FitResult:
                 photometry.append(dict(observation=o.name, band=o.band, component=c.name,
                                        sed_class=type(c.sed).__name__, total_microjy=self.fluxes[c.name][o.band],
                                        frame_rate=float(image.sum()), x_observation=float(xy[0]), y_observation=float(xy[1])))
-            for key, array in planes.items():
-                header = fits.Header() if o.header is None or key == 'PSF' else o.header.copy()
-                header['BUNIT'] = 'DIMENSIONLESS' if key in {'MASK', 'RESIDSIG', 'PSF'} else 'ELECTRONS/S'
-                if key == 'PSF':
-                    header['PSFCENX'], header['PSFCENY'] = o.psf.center
-                    header['PIXSCALE'] = o.psf.pixel_scale
-                    header['PIXINTEG'] = o.psf.pixel_integrated
-                hdus.append(fits.ImageHDU(np.asarray(array), header=header, name=f'{o.name}_{key}'))
-        fits.HDUList(hdus).writeto(directory/'images.fits', overwrite=True, checksum=True)
+            products.append((o, planes))
+        self._write_images(directory/'images.fits', products)
         Table(rows=photometry).write(directory/'photometry.ecsv', format='ascii.ecsv', overwrite=True)
         fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(self.covariance, name='COVARIANCE'),
                       fits.ImageHDU(self.correlation, name='CORRELATION'),
@@ -208,6 +215,38 @@ class FitResult:
             body += '<img src="diagnostic.png" alt="Image model and residuals" style="max-width:100%"><img src="sed.png" alt="Independent component SEDs" style="max-width:100%">'
         body += '<p><a href="result.json">Parameters and provenance</a> · <a href="photometry.ecsv">Component photometry</a> · <a href="images.fits">Images</a> · <a href="uncertainty.fits">Local covariance</a></p>'
         (directory/'index.html').write_text('<!doctype html><html><meta charset="utf-8"><title>ChroMorph QA</title><body>'+body+'</body></html>')
+
+    def _write_images(self, path, products):
+        # Covariance updates often leave every image unchanged. Check the
+        # actual arrays and metadata, including extension order, on each save.
+        metadata = []
+        inputs = []
+        for o, planes in products:
+            psf = fits.Header()
+            psf['PSFCENX'], psf['PSFCENY'] = o.psf.center
+            psf['PIXSCALE'] = o.psf.pixel_scale
+            psf['PIXINTEG'] = o.psf.pixel_integrated
+            metadata.append(psf)
+            inputs.append((o.name, o.header.tostring() if o.header is not None else None,
+                           psf.tostring(), tuple((name, array_signature(array))
+                                                 for name, array in planes.items())))
+        signature = path.resolve(), tuple(inputs)
+        cache = self._image_cache
+        if signature in cache and _file_digest(path) == cache[signature]:
+            return
+        cache.clear()
+        hdus = [fits.PrimaryHDU()]
+        for (o, planes), psf in zip(products, metadata):
+            for key, array in planes.items():
+                header = fits.Header() if o.header is None or key == 'PSF' else o.header.copy()
+                header['BUNIT'] = 'DIMENSIONLESS' if key in {'MASK', 'RESIDSIG', 'PSF'} else 'ELECTRONS/S'
+                if key == 'PSF':
+                    header.extend(psf)
+                hdus.append(fits.ImageHDU(np.asarray(array), header=header, name=f'{o.name}_{key}'))
+        fits.HDUList(hdus).writeto(path, overwrite=True, checksum=True)
+        digest = _file_digest(path)
+        if digest is not None:
+            cache[signature] = digest
 
     def _plots(self, directory):
         import matplotlib
