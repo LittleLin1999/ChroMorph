@@ -1,13 +1,16 @@
 """Stable sufficient statistics for fixed Gaussian multi-image likelihoods."""
 from dataclasses import dataclass
+from functools import cached_property
 import time
 import numpy as np
 from scipy.linalg import qr, qr_update
 from .noise import whitening_for
 
 
-@dataclass
+@dataclass(init=False)
 class GaussianStatistics:
+    """QR statistics with diagnostics computed only when requested."""
+
     R: np.ndarray
     z: np.ndarray
     perpendicular_chi2: float
@@ -18,6 +21,30 @@ class GaussianStatistics:
     gram: object = None
     rhs: object = None
     constant: object = None
+
+    def __init__(self, R, z, perpendicular_chi2, log_normalization, n_pixels,
+                 singular_values=None, rank=None, gram=None, rhs=None, constant=None):
+        self.R, self.z = R, z
+        self.perpendicular_chi2 = perpendicular_chi2
+        self.log_normalization = log_normalization
+        self.n_pixels = n_pixels
+        self.gram, self.rhs, self.constant = gram, rhs, constant
+        if singular_values is not None:
+            self.singular_values = singular_values
+        if rank is not None:
+            self.rank = rank
+
+    @cached_property
+    def singular_values(self):
+        return np.linalg.svd(self.R, compute_uv=False)
+
+    @cached_property
+    def rank(self):
+        values = self.singular_values
+        if not len(values):
+            return 0
+        cutoff = max(values[0]*max(self.n_pixels, self.R.shape[1])*np.finfo(float).eps, 1e-15)
+        return int(np.count_nonzero(values > cutoff))
 
     @classmethod
     def build(cls, templates, data, whitening):
@@ -44,7 +71,12 @@ class GaussianStatistics:
 
     @property
     def nbytes(self):
-        return (self.R.nbytes+self.z.nbytes+self.singular_values.nbytes+128
+        # Reserve space even before the singular values are materialized.
+        reserved = min(self.R.shape) * self.R.real.itemsize
+        singular = self.__dict__.get('singular_values')
+        if singular is not None:
+            reserved = singular.nbytes
+        return (self.R.nbytes+self.z.nbytes+reserved+128
                 + (0 if self.gram is None else self.gram.nbytes+self.rhs.nbytes))
 
     @property
@@ -148,10 +180,8 @@ class CompressedGaussianLikelihood:
                     self.metrics['whitened_columns'] += design.shape[1]
                 z = q.T@fixed.target
                 perpendicular = fixed.target-q@z
-                singular = np.linalg.svd(r,compute_uv=False)
-                cutoff = max(singular[0]*max(design.shape)*np.finfo(float).eps,1e-15) if len(singular) else 1e-15
                 stats = GaussianStatistics(r,z,float(perpendicular@perpendicular),fixed.whitening.log_normalization,
-                    len(fixed.target),singular,int(np.count_nonzero(singular>cutoff)),gram,rhs,float(fixed.target@fixed.target))
+                    len(fixed.target),gram=gram,rhs=rhs,constant=float(fixed.target@fixed.target))
                 self._states[observation.name] = SpatialStatisticsState(data_key,spatial,design,q,stats)
                 self._statistics[key] = stats
                 self.metrics['statistics_builds'] += 1

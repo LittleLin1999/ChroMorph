@@ -44,3 +44,56 @@ def test_projected_amplitudes_respect_bounds_and_flag_flux_exchange(renderer):
     fitted = projection.solve(scene.registry.unpack())
     assert all(fitted[n] >= 0 for n in projection.names)
     assert projection.last_diagnostics['rank'] < len(projection.names)
+
+
+def test_only_requested_diagnostics_use_svd(renderer, monkeypatch):
+    from dataclasses import asdict
+    calls = []
+    original = np.linalg.svd
+
+    def counted(matrix, **kwargs):
+        calls.append(matrix.copy())
+        return original(matrix, **kwargs)
+
+    monkeypatch.setattr(np.linalg, 'svd', counted)
+    with Scene(observations(), renderer=renderer) as scene:
+        scene.add_component(clump('one', moving=True))
+        projection = LinearProjection(scene)
+        assert projection.last_diagnostics == {}
+        values = scene.registry.unpack()
+        for x in (8., 8.1, 8.2):
+            values['one.morphology.x'] = x
+            projection.solve(values)
+        stats = scene.compressed.statistics(values)['blue']
+        size = stats.nbytes
+        assert not calls
+        assert projection.last_diagnostics['rank'] == 2
+        assert projection.last_diagnostics['n_amplitudes'] == 2
+        assert len(calls) == 1
+        assert stats.rank == 2
+        np.testing.assert_array_equal(asdict(stats)['singular_values'],
+                                      original(stats.R, compute_uv=False))
+        assert stats.nbytes == size and len(calls) == 2
+
+
+def test_projection_refreshes_bounds_and_calibration(renderer):
+    from dataclasses import replace
+    with Scene(observations(), renderer=renderer) as scene:
+        scene.add_component(clump('one'))
+        values = scene.registry.unpack()
+        values['one.flux.blue'] = 4.
+        injected = scene.predict(values)[0]
+        for o in scene.observations:
+            o.data[:] = injected[o.name]
+        projection = LinearProjection(scene)
+        name = 'one.flux.blue'
+        first = projection.solve(values)
+        np.testing.assert_allclose(first[name], 4.)
+        previous = projection.last_diagnostics
+        values['observation.blue.log_calibration'] = np.log(2.)
+        np.testing.assert_allclose(projection.solve(values)[name], 2.)
+        param = scene.registry.parameters[name]
+        scene.registry.parameters[name] = replace(param, value=1., upper=1.5)
+        np.testing.assert_allclose(projection.solve(values)[name], 1.5)
+        assert previous['active_bounds'][0] == 0
+        assert projection.last_diagnostics['active_bounds'][0] == 1
