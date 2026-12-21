@@ -46,13 +46,13 @@ def _build(module, source, threads):
 
 
 @lru_cache(maxsize=8)
-def _checked(threads, params):
+def _checked(threads, params, probe_n=3.5):
     module = _extension()
     if module is None:
         return None
     # Exercise both the stopping criterion and interpolation on this build.
-    ref = galsim.Sersic(n=3.5, half_light_radius=1.3, gsparams=params)
-    test = galsim.Sersic(n=3.5, half_light_radius=1.3, gsparams=params)
+    ref = galsim.Sersic(n=probe_n, half_light_radius=1.3, gsparams=params)
+    test = galsim.Sersic(n=probe_n, half_light_radius=1.3, gsparams=params)
     test._sbp = _build(module, test, threads)
     if test.maxk != ref.maxk or test.stepk != ref.stepk:
         return None
@@ -80,7 +80,7 @@ class ParallelTables:
         # The renderer owns this unshifted profile. Delay the expensive table
         # until an actual draw, since the parent only sizes remote FFTs.
         profile = getattr(source, "original", source)
-        if type(profile) is not galsim.Sersic or profile.n < 3.5 or profile.trunc:
+        if not self.threads or type(profile) is not galsim.Sersic or profile.trunc:
             return
         # GalSim 2.8.5 converts table_spacing to an integer. A zero log-k
         # increment would also hang the reference path, so reject it first.
@@ -88,9 +88,15 @@ class ParallelTables:
         if params.table_spacing <= 0 or not params.kvalue_accuracy > 0:
             raise ValueError("Sérsic tables require positive table_spacing and kvalue_accuracy")
         try:
-            module = _checked(self.threads, profile.gsparams)
+            # Older optional builds only support high indices. Do not let
+            # a low-index request disable them for the rest of the scene.
+            if profile.n < 3.5 and profile.n < getattr(_extension(), "minimum_profile_n", 3.5):
+                return
+            # Dispatch overhead dominates short low-index integrals.
+            lanes = 1 if profile.n < .75 else self.threads
+            module = _checked(lanes, params, .5 if profile.n < 3.5 else 3.5)
             if module is not None:
-                profile._sbp = _build(module, profile, self.threads)
+                profile._sbp = _build(module, profile, lanes)
                 self.metrics["sersic_table_profiles"] += 1
                 return
         except (ImportError, OSError, AttributeError, RuntimeError, ValueError, TypeError,

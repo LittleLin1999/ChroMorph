@@ -163,6 +163,7 @@ static void finalize_profile(const galsim::SBProfile& profile) {
 }
 
 PYBIND11_MODULE(_sersic_tables, module) {
+    module.attr("minimum_profile_n") = .3;
     module.def("shape", [](double n, double radius, double re, double q, double pa,
         const galsim::GSParams& params, py::array_t<double, py::array::c_style> matrix,
         double dk, int ymin, py::array_t<std::complex<double>, py::array::c_style> kernel) {
@@ -201,7 +202,7 @@ PYBIND11_MODULE(_sersic_tables, module) {
     // our independent table alive without changing GalSim's Python classes.
     module.def("profile", [](double n, double scale, double flux,
                              const galsim::GSParams& params, unsigned threads) {
-        if (threads < 1 || threads > 32 || !(n >= 3.5 && n <= 6.2) ||
+        if (threads < 1 || threads > 32 || !(n >= .3 && n <= 6.2) ||
             !(params.table_spacing > 0.) || !(params.kvalue_accuracy > 0.))
             throw std::invalid_argument("Unsupported Sersic table request");
         if (failed) throw std::runtime_error("Sersic table backend unavailable");

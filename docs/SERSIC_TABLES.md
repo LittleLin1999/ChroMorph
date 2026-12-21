@@ -1,6 +1,6 @@
 # Optional parallel Sérsic tables on macOS
 
-For fits that repeatedly change a high Sérsic index, ChroMorph can run
+For fits that repeatedly change the Sérsic index, ChroMorph can run
 independent Hankel integrals concurrently. The extension preserves GalSim's
 frequency sequence, integration tolerances, stopping rule, spline construction
 and ordered sums. It also splits large sheared Fourier images across
@@ -21,10 +21,17 @@ loop for these settings.
 ## When it runs
 
 Select `fitting.spatial_execution: auto` and `fitting.workers: 1`.
-Only untruncated GalSim profiles with n ≥ 3.5 are eligible. With four or
+Untruncated GalSim profiles across the supported range 0.3 ≤ n ≤ 6.2
+are eligible. For n < 0.75, short tables use the native serial integrator
+to avoid the overhead of dispatching small batches. With four or
 more CPUs, the local renderer uses up to eight parallel tasks. Band workers
 with split FFTs use up to two. Each index helper uses the native integral and
 spline on a single thread, without speculative samples or row splitting.
+The renderer and optional local shape derivatives use the same process-local
+table cache for identical indices and GSParams. Eviction or separate processes
+can still cause a rebuild. Older extensions without low-index support retain
+their original cutoff of 3.5 until rebuilt.
+
 Nested fitting processes, `off` and `cache` retain standard GalSim tables.
 
 Set `CHROMORPH_SERSIC_THREADS` before creating the scene to cap the number
@@ -43,7 +50,7 @@ that disabled the feature in a renderer. Both include band-worker activity.
 The optional extension shares C++ types with the GalSim 2.8.5 macOS 14
 arm64 CPython 3.11 wheel. It requires Apple's Clang and libdispatch.
 The runtime checks the GalSim binary fingerprint before loading the module.
-On the first eligible request it compares stepK, maxK and four Fourier
+For each thread count, GSParams and index range it checks stepK, maxK and four Fourier
 grids against GalSim. A missing extension, incompatible binary, failed
 probe or native calculation error leaves the original GalSim profile in use.
 The extension only acts on profiles owned by ChroMorph's cached renderer.

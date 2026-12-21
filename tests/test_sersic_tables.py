@@ -46,7 +46,7 @@ def test_skip_unqualified_sources(monkeypatch):
         pytest.fail("No extension probe expected")
     monkeypatch.setattr(tables, "_extension", unexpected)
     engine = tables.ParallelTables(4)
-    for profile in (galsim.Gaussian(sigma=1.), galsim.Sersic(3.49, scale_radius=.2),
+    for profile in (galsim.Gaussian(sigma=1.), galsim.Sersic(.5, scale_radius=.2, trunc=5.),
                     galsim.Sersic(4., scale_radius=.001, trunc=5.)):
         engine.prepare(profile)
     assert engine.metrics == dict(sersic_table_profiles=0, sersic_table_fallbacks=0)
@@ -101,9 +101,11 @@ def test_native_profiles_match_galsim(accuracy):
     plain = GalSimRenderer(accuracy=accuracy)
     obs = observations(size=25)[0]
     obs.matrix[0, 1] = .003
-    for n in (3.49, 3.5, 4.867, 4.8670001, 6.2):
+    indices = (.3, .5, .749, .75, 1., 1.5, 2., 2.5, 3.49, 3.5, 4.867, 4.8670001, 6.2)
+    for n in indices:
         np.testing.assert_array_equal(draw(fast, obs, n), draw(plain, obs, n))
-    assert fast.tables.metrics["sersic_table_profiles"] == 4
+    minimum = getattr(tables._extension(), 'minimum_profile_n', 3.5)
+    assert fast.tables.metrics["sersic_table_profiles"] == sum(n >= minimum for n in indices)
     assert fast.tables.metrics["sersic_table_fallbacks"] == 0
     assert galsim._galsim.SBSersic is cls
 
@@ -156,3 +158,34 @@ def test_no_zero_step_in_native_or_reference_loop(setting, monkeypatch):
     monkeypatch.setattr(tables, "_checked", lambda *args: pytest.fail("Started invalid grid"))
     with pytest.raises(ValueError, match="positive"):
         tables.ParallelTables(2).prepare(source)
+
+
+def test_legacy_module_skips_low_index_without_disabling_high(monkeypatch):
+    legacy = SimpleNamespace()
+    monkeypatch.setattr(tables, '_extension', lambda: legacy)
+    monkeypatch.setattr(tables, '_checked', lambda *args: pytest.fail("Unsupported request"))
+    engine = tables.ParallelTables(4)
+    engine.prepare(galsim.Sersic(2., half_light_radius=1.))
+    assert engine.threads == 4 and engine.metrics['sersic_table_fallbacks'] == 0
+
+
+def test_low_index_dispatch_preserves_exact_index_and_thread_cap(monkeypatch):
+    calls = []
+
+    def profile(n, radius, flux, params, threads):
+        calls.append((n, threads))
+        return galsim._galsim.SBSersic(n, radius, flux, 0., params)
+
+    module = SimpleNamespace(profile=profile, minimum_profile_n=.3)
+    monkeypatch.setattr(tables, '_extension', lambda: module)
+    monkeypatch.setattr(tables, '_checked', lambda *args: module)
+    engine = tables.ParallelTables(3)
+    for n in (.5, .749999999, .75, 2.34999999, 2.35, 4.):
+        engine.prepare(galsim.Sersic(n, half_light_radius=1.))
+    assert calls == [(.5, 1), (.749999999, 1), (.75, 3), (2.34999999, 3), (2.35, 3), (4., 3)]
+    assert engine.threads == 3
+
+
+def test_disabled_tables_skip_even_short_integrals(monkeypatch):
+    monkeypatch.setattr(tables, "_extension", lambda: pytest.fail("Unexpected native request"))
+    tables.ParallelTables(0).prepare(galsim.Sersic(.5, scale_radius=.5))
