@@ -60,10 +60,19 @@ def projected_jacobian(objective, vector):
             cross = np.zeros(len(points))
             affected = {roots[n] for _, n in e._morphology_names[c.name]}
             affected.update((roots[dx], roots[dy]))
+            analytic = {}
+            if objective.shape_derivatives and not parallel:
+                from ._shape import eligible_columns
+                analytic = eligible_columns(e, c, o, values, columns)
+                if analytic:
+                    objective.metrics['shape_batches'] = objective.metrics.get('shape_batches', 0) + 1
             for j in sorted(columns[key] for key in affected & moving):
-                trial = e.unit_template(c, o, trials[j])
-                delta = (trial - template).ravel()[fixed.included]
-                derivative = e.whiten(o, delta) / steps[j]
+                if j in analytic:
+                    derivative = e.whiten(o, analytic[j].ravel()[fixed.included])
+                else:
+                    trial = e.unit_template(c, o, trials[j])
+                    delta = (trial - template).ravel()[fixed.included]
+                    derivative = e.whiten(o, delta) / steps[j]
                 raw[:, j] -= (scale * values[name]) * derivative
                 cross[j] = derivative @ residual
             design.append(column)

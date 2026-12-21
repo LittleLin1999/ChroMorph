@@ -26,7 +26,7 @@ def fit_scene(scene,*,optimizer='trf',multistart=3,seed=0,max_nfev=300,variable_
     from .result import FitResult,_json
     if likelihood not in {'compressed','pixel'}:raise ValueError('likelihood must be compressed or pixel')
     if likelihood=='pixel' and optimizer!='trf':raise ValueError('Pixel-reference fitting supports trf')
-    if jacobian not in {'dependency','projected','scipy'}:raise ValueError('Use dependency, projected or scipy Jacobians')
+    if jacobian not in {'dependency','projected','shape','scipy'}:raise ValueError('Use dependency, projected, shape or scipy Jacobians')
     multistart=(3 if multistart else 1) if isinstance(multistart,bool) else int(multistart)
     if multistart<1 or optimizer not in {'trf','L-BFGS-B'}:raise ValueError('Use positive multistart and trf or L-BFGS-B')
     if not scene.components:raise ValueError('Scene has no components')
@@ -64,7 +64,9 @@ def fit_scene(scene,*,optimizer='trf',multistart=3,seed=0,max_nfev=300,variable_
                     extra={}
                     if checkpoint is not None and 'callback' in inspect.signature(least_squares).parameters:extra['callback']=callback
                     if jacobian=='dependency':extra['jac']=objective.jacobian
-                    elif jacobian=='projected':extra['jac']=objective.projected_jacobian
+                    elif jacobian in ('projected','shape'):
+                        objective.shape_derivatives = jacobian == 'shape'
+                        extra['jac']=objective.projected_jacobian
                     elif objective.workers is not None and 'workers' in inspect.signature(least_squares).parameters:extra['workers']=objective.workers
                     fit=least_squares(objective.residual,start,bounds=(lo,hi),x_scale='jac',diff_step=1e-4,
                         ftol=tolerance,xtol=tolerance,gtol=tolerance,max_nfev=max_nfev,**extra)

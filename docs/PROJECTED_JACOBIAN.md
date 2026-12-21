@@ -35,3 +35,28 @@ See `result.performance["jacobian"]` for `projected_jacobians` and
 `projection_fallbacks`. Missing counters mean zero. A fallback can incur
 extra work and does not necessarily reproduce a full default run after
 earlier projected steps. L-BFGS-B does not use this Jacobian.
+
+## Experimental shape derivatives
+
+Use `scene.fit(jacobian="shape")` with a scene configured for `cache` or
+`auto` spatial execution. This extends `projected` for local Sérsic fits
+on the [pinned native backend](SERSIC_TABLES.md). Rebuild the optional
+extension after updating. Check `result.performance["jacobian"]` for
+`shape_batches` (one triple per eligible component and observation).
+A missing counter means that no native triples were computed.
+
+The native kernel differentiates the radial Fourier profile on the current
+GalSim grid and applies the chain rule for semimajor half-light radius,
+axis ratio and position angle in degrees. It includes the shift and the
+PSF before GalSim folds the spectrum and performs each inverse FFT. It does
+not differentiate discrete changes of FFT size or the approximation
+switches of the radial table. The index and centroids use the usual spatial
+differences. The uncertainty calculation is unchanged.
+
+All three shape parameters must vary independently. Tied or fixed triples,
+nonintegrated PSFs, active band pools, large grids, nonstandard table
+spacing, missing native support or old extension builds use the projected
+path. The existing projection safeguards still apply. The native path
+is most useful for repeated fits with a fixed index. Varying the index can
+require an additional integral table and the optimizer may take more
+steps. Compare fit times, solutions and uncertainties on your own data.

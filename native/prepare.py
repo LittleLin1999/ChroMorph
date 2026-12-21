@@ -39,6 +39,10 @@ def prepare(archives, destination):
     notice = table[:table.index("*/") + 2]
     methods = table[begin:end] + table[solver:finish].replace("TSpline::", "")
     (out / "spline.inc").write_text(notice + "\n" + methods)
+    header = header.replace("        double kValue(double ksq) const;",
+        "        double kValue(double ksq) const;\n        double slope(double t) const;")
+    header = header.replace("        ~SBSersicImpl() {}",
+        "        ~SBSersicImpl() {}\n        const SersicInfo& info() const { return *_info; }")
     (out / "ChroSersicImpl.h").write_text(header.replace("mutable TableBuilder _ft",
                                                        "mutable ChroSpline _ft"))
     sersic = sersic.replace('"SBSersicImpl.h"', '"ChroSersicImpl.h"')

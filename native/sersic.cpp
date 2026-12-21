@@ -112,6 +112,15 @@ public:
         setupSpline();
     }
 
+    double derivative(double x) const {
+        if (!(x >= _args.front() && x <= _args.back())) return 0.;
+        const int i = std::max(1, std::min(_n-1, int(std::ceil((x-_args.front())/step))));
+        const double h = _args[i] - _args[i-1];
+        const double a = (_args[i]-x)/h, b = 1.-a;
+        return (_vals[i]-_vals[i-1])/h +
+            h*((1.-3.*a*a)*_y2[i-1]+(3.*b*b-1.)*_y2[i])/6.;
+    }
+
     double operator()(double x) const {
         if (!(x >= _args.front() && x <= _args.back())) return 0.;
         const int i = static_cast<int>(std::ceil((x - _args.front()) / step));
@@ -122,7 +131,72 @@ public:
 
 #include "SBSersic.inc"
 
+#include <pybind11/numpy.h>
+namespace py = pybind11;
+
+namespace galsim {
+// dF/dt for t = squared radial frequency in scale-radius units.
+double ChroSersicInfo::slope(double t) const {
+    if (t >= _ksq_max) return -(_highk_a + 1.5*_highk_b/std::sqrt(t))/(t*t);
+    if (t < _ksq_min) return _kderiv2 + 2.*t*_kderiv4;
+    const double x = .5*std::log(t);
+    return (.5*_ft.derivative(x)-_ft(x))/(t*t);
+}
+struct ShapeProfile : ChroSersic {
+    using ChroSersic::ChroSersic;
+    const ChroSersicInfo& info() const {
+        return static_cast<const SBSersicImpl&>(*_pimpl).info();
+    }
+};
+}
+
+// Both entry points share the same private table cache. An interrupted
+// buildFT may leave a partial entry, so disable both on failure.
+static bool failed = false;
+static void finalize_profile(const galsim::SBProfile& profile) {
+    try {
+        profile.maxK();
+    } catch (...) {
+        failed = true;
+        throw;
+    }
+}
+
 PYBIND11_MODULE(_sersic_tables, module) {
+    module.def("shape", [](double n, double radius, double re, double q, double pa,
+        const galsim::GSParams& params, py::array_t<double, py::array::c_style> matrix,
+        double dk, int ymin, py::array_t<std::complex<double>, py::array::c_style> kernel) {
+        if (!(n>=.3 && n<=6.2 && q>0 && q<=1 && radius>0 && re>0 && dk>0 &&
+              params.table_spacing>=1. && params.kvalue_accuracy>0.) ||
+              matrix.ndim()!=2 || matrix.shape(0)!=2 || matrix.shape(1)!=2 || kernel.ndim()!=2)
+            throw std::invalid_argument("Invalid Sersic derivative grid");
+        if (failed) throw std::runtime_error("Sersic table backend unavailable");
+        galsim::ShapeProfile profile(n,radius,1.,0.,params);
+        finalize_profile(profile);
+        const auto& info = profile.info();
+        const auto k=kernel.unchecked<2>();
+        py::array_t<std::complex<double>> result({py::ssize_t(3),k.shape(0),k.shape(1)});
+        auto out = result.mutable_unchecked<3>();
+        const double rad = M_PI/180., s=std::sin(pa*rad), c=std::cos(pa*rad);
+        const auto m=matrix.unchecked<2>();
+        // Pull detector frequencies back through the observation matrix,
+        // then rotate to the principal axes. GalSim's circularized radius
+        // includes sqrt(q), so radius/sqrt(q) is independent of q at fixed re.
+        const double f=dk*radius/std::sqrt(q);
+        const double ux=f*(m(0,0)*c+m(0,1)*s), uy=f*(m(1,0)*c+m(1,1)*s);
+        const double vx=f*(m(0,1)*c-m(0,0)*s), vy=f*(m(1,1)*c-m(1,0)*s);
+        for (py::ssize_t j=0;j<k.shape(0);++j) {
+            const double y = double(j)+ymin;
+            for (py::ssize_t i=0;i<k.shape(1);++i) {
+                const double u=ux*i+uy*y, v=vx*i+vy*y, t=u*u+q*q*v*v;
+                const auto d = k(j,i)*(2.*info.slope(t));
+                out(0,j,i)=d*(t/re);
+                out(1,j,i)=d*(q*v*v);
+                out(2,j,i)=d*((1.-q*q)*u*v*rad);
+            }
+        }
+        return result;
+    });
     // Return the existing SBProfile binding. Its shared implementation keeps
     // our independent table alive without changing GalSim's Python classes.
     module.def("profile", [](double n, double scale, double flux,
@@ -130,20 +204,10 @@ PYBIND11_MODULE(_sersic_tables, module) {
         if (threads < 1 || threads > 32 || !(n >= 3.5 && n <= 6.2) ||
             !(params.table_spacing > 0.) || !(params.kvalue_accuracy > 0.))
             throw std::invalid_argument("Unsupported Sersic table request");
-        // An exception in upstream buildFT may leave a partial cache entry.
-        // Never hand that entry to another scene in the same interpreter.
-        static bool failed = false;
         if (failed) throw std::runtime_error("Sersic table backend unavailable");
         table_threads = threads;
         galsim::SBProfile profile = galsim::ChroSersic(n, scale, flux, 0., params);
-        // Finish building before publishing the profile. A failed request
-        // can still be handled by the original GalSim object.
-        try {
-            profile.maxK();
-        } catch (...) {
-            failed = true;
-            throw;
-        }
+        finalize_profile(profile);
         return profile;
     });
 }
