@@ -83,6 +83,16 @@ class ProfiledObjective:
             trial=vector.copy();trial[i]=candidate;points.append(trial);steps.append(step)
         return points,np.array(steps)
 
+    def projected_jacobian(self, vector):
+        from .projected import projected_jacobian
+        jac = projected_jacobian(self, vector)
+        if jac is None:
+            self.metrics['projection_fallbacks'] = self.metrics.get('projection_fallbacks', 0) + 1
+            return self.jacobian(vector)
+        self.metrics['jacobians'] += 1
+        self.metrics['projected_jacobians'] = self.metrics.get('projected_jacobians', 0) + 1
+        return jac
+
     def jacobian(self,vector):
         base=self.evaluate(vector,residual=True);points,steps=self.difference_points(vector)
         # Only independent spatial templates may run ahead of the solves.
